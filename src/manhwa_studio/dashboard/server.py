@@ -259,22 +259,36 @@ def build_cli_job_spec(payload: Dict[str, Any], root_dir: Optional[Path] = None)
         project_path = str(payload.get("project_path") or f"data/projects/{series_slug}/chapter_{chapter:03d}")
         scene = str(payload.get("scene") or "").strip()
         panel = str(payload.get("panel") or "").strip()
-        captions = bool(payload.get("captions", False))
+        second_panel = str(payload.get("second_panel") or "").strip()
+        captions = bool(payload.get("captions", True))
         hook = str(payload.get("hook") or "").strip()
+        style = str(payload.get("style") or "viral_hero").strip()
+        theme = str(payload.get("theme") or "auto").strip()
+        badge = str(payload.get("badge") or "").strip()
+        series_title = str(payload.get("series_title") or "").strip()
+        aspect = str(payload.get("aspect") or "16x9").strip()
 
-        args = ["pro-thumbnail", "-p", project_path]
+        args = ["pro-thumbnail", "-p", project_path, "--style", style, "--theme", theme, "--aspect", aspect]
         if scene:
             args.extend(["--scene", scene])
         if panel:
             args.extend(["--panel", panel])
+        if second_panel:
+            args.extend(["--second-panel", second_panel])
         if captions:
             args.append("--captions")
+        else:
+            args.append("--no-captions")
         if hook:
             args.extend(["--hook", hook])
+        if badge:
+            args.extend(["--badge", badge])
+        if series_title:
+            args.extend(["--series-title", series_title])
 
         return {
             "job_type": "pro-thumbnail",
-            "title": f"Thumbnail: {series_name} Ch.{chapter} ({scene or panel or 'Auto'})",
+            "title": f"Thumbnail ({aspect} {style}): {series_name} Ch.{chapter} ({scene or panel or 'Auto'})",
             "command_args": args,
             "lane": "script",
             "series_slug": series_slug,
@@ -518,6 +532,16 @@ def build_cli_job_spec(payload: Dict[str, Any], root_dir: Optional[Path] = None)
             "command_args": args,
             "lane": "script",
             "series_slug": folder,
+            "chapters": [],
+        }
+
+    elif action == "yt-auth":
+        return {
+            "job_type": "yt-auth",
+            "title": "YouTube OAuth 2.0 Re-Authentication",
+            "command_args": ["yt-auth"],
+            "lane": "script",
+            "series_slug": "",
             "chapters": [],
         }
 
@@ -779,6 +803,61 @@ def make_handler_class(app_state: DashboardAppState):
 
             try:
                 body = self._read_json_body()
+
+                if path == "/api/studio/generate-thumbnail":
+                    from manhwa_studio.story.script_writer import load_scene_manifest
+                    from manhwa_studio.studio_pro.pro_pipeline import ProPipeline
+
+                    slug = str(body.get("series_slug") or "").strip()
+                    ch = int(body.get("chapter", 1))
+                    proj_dir = app_state.scanner.projects_dir / slug / f"chapter_{ch:03d}"
+                    if not proj_dir.exists():
+                        self._send_json({"ok": False, "error": f"Project folder not found: {proj_dir}"}, status=404)
+                        return
+
+                    pipeline = ProPipeline(proj_dir)
+                    m_file = pipeline.pm.scripts_dir / "scene_manifest.json"
+                    manifest = load_scene_manifest(m_file) if m_file.exists() else None
+                    aspect = str(body.get("aspect") or "16x9").strip()
+                    is_short = aspect.lower() in ("9x16", "9:16", "short", "shorts", "vertical")
+                    out_thumb = proj_dir / "reports" / ("pro_short_thumbnail_9x16.jpg" if is_short else "pro_thumbnail.jpg")
+
+                    pipeline.thumbnail_designer.target_size = (1080, 1920) if is_short else (1280, 720)
+                    pipeline.thumbnail_designer.generate_pro_thumbnail(
+                        artwork_dir=pipeline.pm.artwork_dir,
+                        manifest=manifest,
+                        output_file=out_thumb,
+                        hindi_hook=str(body.get("hook") or "").strip() or None,
+                        custom_panel=str(body.get("panel") or "").strip() or None,
+                        custom_scene_id=str(body.get("scene") or "").strip() or None,
+                        include_caption=bool(body.get("captions", True)),
+                        style_preset=str(body.get("style") or "viral_hero").strip(),
+                        color_theme=str(body.get("theme") or "auto").strip(),
+                        badge_override=str(body.get("badge") or "").strip() or None,
+                        series_title_override=str(body.get("series_title") or "").strip() if body.get("series_title") else None,
+                        second_panel=str(body.get("second_panel") or "").strip() or None,
+                    )
+                    rel_thumb = str(out_thumb.relative_to(app_state.root_dir)).replace("\\", "/")
+                    self._send_json({"ok": True, "thumbnail_path": rel_thumb, "aspect": aspect})
+                    return
+
+                if path == "/api/studio/generate-banner":
+                    from manhwa_studio.studio_pro.thumbnail_designer import generate_youtube_channel_banner
+
+                    title = str(body.get("title") or "MANHWA STORY STUDIO").strip()
+                    subtitle = str(body.get("subtitle") or "HINDI • FULL MANHWA MOVIES & RECAPS").strip()
+                    tagline = str(body.get("tagline") or "OVERPOWERED MC • MURIM • SYSTEM • DARK FANTASY").strip()
+                    theme = str(body.get("theme") or "crimson_fire").strip()
+                    out_banner = generate_youtube_channel_banner(
+                        root_dir=app_state.root_dir,
+                        channel_title=title,
+                        subtitle_badge=subtitle,
+                        tagline=tagline,
+                        theme_name=theme,
+                    )
+                    rel_banner = str(out_banner.relative_to(app_state.root_dir)).replace("\\", "/")
+                    self._send_json({"ok": True, "banner_path": rel_banner})
+                    return
 
                 if path == "/api/studio/gemini-pro-pack":
                     from PIL import Image, ImageDraw, ImageFont

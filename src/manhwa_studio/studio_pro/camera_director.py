@@ -193,6 +193,25 @@ class CameraDirector:
             return win_bottom, win_top
         return win_top, win_bottom
 
+    @staticmethod
+    def _build_fast_bg_chain(
+        tw: int,
+        th: int,
+        brightness: float,
+        aura_tint: str = "",
+        saturation: Optional[float] = None,
+    ) -> str:
+        """Downscale background before boxblur for 36x fewer pixels and fast 1080p upscale."""
+        bw = max(160, (tw // 6) - ((tw // 6) % 2))
+        bh = max(90, (th // 6) - ((th // 6) % 2))
+        eq_str = f"brightness={brightness:.2f}"
+        if saturation is not None:
+            eq_str += f":saturation={saturation:.2f}"
+        return (
+            f"[bg_in]scale={bw}:{bh}:force_original_aspect_ratio=increase:flags=fast_bilinear,"
+            f"crop={bw}:{bh},boxblur=5:2,eq={eq_str}{aura_tint},scale={tw}:{th}:flags=bilinear[bg];"
+        )
+
     def build_wide_zoom_filter(
         self,
         scene: SceneItem,
@@ -236,10 +255,7 @@ class CameraDirector:
             scaled_w = int(round(orig_w * (vp_h / max(1, orig_h))))
             scaled_w += scaled_w % 2
 
-        bg_chain = (
-            f"[bg_in]scale={tw}:{th}:force_original_aspect_ratio=increase,"
-            f"crop={tw}:{th},boxblur=28:5,eq=brightness=-0.22:saturation=0.90{aura_tint}[bg];"
-        )
+        bg_chain = self._build_fast_bg_chain(tw, th, brightness=-0.22, aura_tint=aura_tint, saturation=0.90)
         shadow_w = min(tw, vp_w + 36)
         shadow_x = (tw - shadow_w) // 2
         panel_x = (tw - vp_w) // 2
@@ -267,7 +283,7 @@ class CameraDirector:
             fg_chain = (
                 f"[fg_in]scale={scaled_w}:{scaled_h}:flags=lanczos,"
                 f"crop={vp_w}:{vp_h}:{cx}:{y_mid},"
-                f"scale='trunc(iw*(1+0.06*t/{dur:.3f})/2)*2':'trunc(ih*(1+0.06*t/{dur:.3f})/2)*2':eval=frame,"
+                f"scale='max({vp_w},trunc(iw*(1+0.06*min(1,t/{dur:.3f}))/2)*2)':'max({vp_h},trunc(ih*(1+0.06*min(1,t/{dur:.3f}))/2)*2)':eval=frame,"
                 f"crop={vp_w}:{vp_h}:'(iw-{vp_w})/2':'(ih-{vp_h})/2'[fg];"
             )
             overlay_expr = f"[bg_sh][fg]overlay={panel_x}:0:eval=frame,fps={fps}{fade_suffix}"
@@ -278,7 +294,7 @@ class CameraDirector:
             fg_chain = (
                 f"[fg_in]scale={scaled_w}:{scaled_h}:flags=lanczos,"
                 f"crop={vp_w}:{vp_h}:{cx}:{y_mid},"
-                f"scale='trunc(iw*(1.06-0.06*t/{dur:.3f})/2)*2':'trunc(ih*(1.06-0.06*t/{dur:.3f})/2)*2':eval=frame,"
+                f"scale='max({vp_w},trunc(iw*(1.06-0.055*min(1,t/{dur:.3f}))/2)*2)':'max({vp_h},trunc(ih*(1.06-0.055*min(1,t/{dur:.3f}))/2)*2)':eval=frame,"
                 f"crop={vp_w}:{vp_h}:'(iw-{vp_w})/2':'(ih-{vp_h})/2'[fg];"
             )
             overlay_expr = f"[bg_sh][fg]overlay={panel_x}:0:eval=frame,fps={fps}{fade_suffix}"
@@ -378,10 +394,7 @@ class CameraDirector:
                 f"eq=brightness=-0.16:saturation=0.72[p_right];"
             )
 
-        bg_chain = (
-            f"[bg_in]scale={tw}:{th}:force_original_aspect_ratio=increase,"
-            f"crop={tw}:{th},boxblur=28:5,eq=brightness=-0.16{aura_tint}[bg];"
-        )
+        bg_chain = self._build_fast_bg_chain(tw, th, brightness=-0.16, aura_tint=aura_tint)
         active_x = right_x if active_side == "right" else left_x
         shadows = (
             f"[bg]drawbox=x={max(0, left_x-8)}:y={max(0, top_y-8)}:w={slot_w+16}:h={slot_h+16}:color=black@0.42:t=fill,"
@@ -416,10 +429,7 @@ class CameraDirector:
         aura_tint = self._ambient_aura_tint(scene, energy)
         fade_suffix = ",fade=t=in:st=0:d=0.10" if (env_cfg.enable_scene_microfade and dur >= 1.2) else ""
 
-        bg_chain = (
-            f"[bg_in]scale={tw}:{th}:force_original_aspect_ratio=increase,"
-            f"crop={tw}:{th},boxblur=25:5,eq=brightness=-0.15{aura_tint}[bg];"
-        )
+        bg_chain = self._build_fast_bg_chain(tw, th, brightness=-0.15, aura_tint=aura_tint)
         fg_base = f"[fg_in]scale=w={tw}:h={th}:force_original_aspect_ratio=decrease[fg_base];"
 
         if preset == "impact_shake":
@@ -434,7 +444,7 @@ class CameraDirector:
                 f"split[bg_in][fg_in];"
                 f"{bg_chain}"
                 f"{fg_base}"
-                f"[fg_base]scale='iw*(1+0.045*t/{dur:.3f})':'ih*(1+0.045*t/{dur:.3f})':eval=frame[fg];"
+                f"[fg_base]scale='max(iw,trunc(iw*(1+0.045*min(1,t/{dur:.3f}))/2)*2)':'max(ih,trunc(ih*(1+0.045*min(1,t/{dur:.3f}))/2)*2)':eval=frame[fg];"
                 f"[bg][fg]overlay=(W-w)/2:(H-h)/2:eval=frame,fps={fps}{fade_suffix}"
             )
         elif preset in ["slow_zoom_out", "zoom_out"]:
@@ -442,7 +452,7 @@ class CameraDirector:
                 f"split[bg_in][fg_in];"
                 f"{bg_chain}"
                 f"{fg_base}"
-                f"[fg_base]scale='iw*(1.045-0.045*t/{dur:.3f})':'ih*(1.045-0.045*t/{dur:.3f})':eval=frame[fg];"
+                f"[fg_base]scale='max(iw,trunc(iw*(1.045-0.04*min(1,t/{dur:.3f}))/2)*2)':'max(ih,trunc(ih*(1.045-0.04*min(1,t/{dur:.3f}))/2)*2)':eval=frame[fg];"
                 f"[bg][fg]overlay=(W-w)/2:(H-h)/2:eval=frame,fps={fps}{fade_suffix}"
             )
         elif preset == "pan_down":
@@ -502,6 +512,7 @@ class CameraDirector:
         v_enc_args = get_video_encoder_args(quality=19, cpu_preset="veryfast", nvenc_preset="p4")
         cmd = [
             "ffmpeg", "-y",
+            "-framerate", str(fps),
             "-loop", "1",
             "-i", str(render_input),
             "-t", f"{duration:.2f}",
@@ -513,14 +524,15 @@ class CameraDirector:
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
             tw, th = self.target_width, self.target_height
+            bg_chain = self._build_fast_bg_chain(tw, th, brightness=-0.15)
             fallback_filter = (
                 f"split[bg_in][fg_in];"
-                f"[bg_in]scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th},boxblur=25:5,eq=brightness=-0.15[bg];"
+                f"{bg_chain}"
                 f"[fg_in]scale=w={tw}:h={th}:force_original_aspect_ratio=decrease[fg];"
                 f"[bg][fg]overlay=(W-w)/2:(H-h)/2,fps={fps}"
             )
             fallback_cmd = [
-                "ffmpeg", "-y", "-loop", "1", "-i", str(image_path),
+                "ffmpeg", "-y", "-framerate", str(fps), "-loop", "1", "-i", str(image_path),
                 "-t", f"{duration:.2f}",
                 "-vf", fallback_filter,
                 "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-an", str(output_path),

@@ -456,32 +456,80 @@
         <div class="grid-2">
           <!-- Left: Thumbnail & Video Preview -->
           <div>
-            <h3 style="font-size:14px; margin-bottom:10px;">Current Thumbnail &amp; Custom Generator</h3>
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; flex-wrap:wrap; gap:6px;">
+              <h3 style="font-size:14px;">&#128293; Viral YouTube Thumbnail &amp; Channel Banner Studio</h3>
+              <button class="btn btn-sm btn-cyan" onclick="generateChannelBannerNow(this)" title="Generate a 2560x1440 YouTube Channel Banner from your top Manhwa series">&#127912; Generate 2560x1440 Channel Banner</button>
+            </div>
             <div id="studio-thumb-preview"
-              style="margin-bottom:12px; background:#000; border-radius:8px; overflow:hidden; min-height:180px; display:flex; align-items:center; justify-content:center;">
+              style="margin-bottom:12px; background:#000; border-radius:8px; overflow:hidden; min-height:200px; display:flex; align-items:center; justify-content:center; border:1px solid #1e293b;">
               <span style="color:var(--text-muted); font-size:13px;">Select a chapter to preview thumbnail</span>
             </div>
             <div class="form-row">
               <div class="form-group">
-                <label>Scene ID (e.g. scene_045)</label>
-                <input type="text" id="thumb-scene-id" placeholder="Click any scene card on the right..." />
+                <label>Aspect Ratio (YouTube vs Shorts)</label>
+                <select id="thumb-aspect-ratio">
+                  <option value="16x9" selected>&#128250; 16:9 YouTube Widescreen (1280x720)</option>
+                  <option value="9x16">&#128241; 9:16 YouTube Shorts / IG Reels Cover (1080x1920)</option>
+                </select>
               </div>
               <div class="form-group">
-                <label>Or Panel File (e.g. panel_045.webp)</label>
-                <input type="text" id="thumb-panel-file" placeholder="Optional override" />
+                <label>Thumbnail Layout Style</label>
+                <select id="thumb-style-preset">
+                  <option value="viral_hero" selected>&#128293; Viral Hero Close-Up (Full Bleed + Glow)</option>
+                  <option value="split_vs">&#9889; Dual Split VS Slash (2 Panels + Lightning)</option>
+                  <option value="recap_grid">&#127916; Multi-Panel Marathon Recap Grid (3 Panels)</option>
+                  <option value="viral_card">&#127183; Hero + Neon Inset Card (2 Panels)</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label>Aura &amp; Typography Color Theme</label>
+                <select id="thumb-color-theme">
+                  <option value="auto" selected>&#10024; Auto-Match Series Genre</option>
+                  <option value="crimson_fire">&#128293; Crimson Fire &amp; Gold (Murim / Action)</option>
+                  <option value="electric_blue">&#9889; Electric Cyan &amp; Yellow (Eleceed / Nano / System)</option>
+                  <option value="purple_demon">&#128520; Demon Purple &amp; Gold (Mount Hua / Dark)</option>
+                  <option value="gold_imperial">&#128081; Imperial Gold &amp; Red (Royal / Estate)</option>
+                  <option value="emerald_poison">&#128013; Emerald Poison &amp; Gold</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="form-group">
+                <label>Primary Scene ID (Click any scene card &rarr;)</label>
+                <input type="text" id="thumb-scene-id" placeholder="Auto-detect most dramatic climax..." />
+              </div>
+              <div class="form-group">
+                <label>Primary Panel File (Optional override)</label>
+                <input type="text" id="thumb-panel-file" placeholder="e.g. panel_045.webp" />
+              </div>
+              <div class="form-group">
+                <label>2nd Panel (For Split VS / Card)</label>
+                <input type="text" id="thumb-second-panel" placeholder="Auto-pick 2nd best panel" />
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="form-group">
+                <label>Top-Left Badge Text (Avoids bottom-right timestamp!)</label>
+                <input type="text" id="thumb-badge-text" placeholder="e.g. CH 1-50 • FULL MOVIE" />
+              </div>
+              <div class="form-group">
+                <label>Series Title Logo Watermark</label>
+                <input type="text" id="thumb-series-title" placeholder="Auto (Series Name)" />
               </div>
             </div>
             <div class="checkbox-row">
               <label class="checkbox-label">
-                <input type="checkbox" id="thumb-captions" /> Add Hindi Hook &amp; Chapter Badge Overlay
+                <input type="checkbox" id="thumb-captions" checked /> Add 3D Viral Hindi Hook, Top-Left Badge &amp; Neon Frame
               </label>
             </div>
             <div class="form-group" style="margin-bottom:12px;">
-              <label>Custom Hindi Hook Text (when overlay enabled)</label>
-              <input type="text" id="thumb-hook-text" placeholder="800 साल पुराना शैतान जाग उठा!" />
+              <label>Viral Hindi / Hinglish Hook (3–7 punchy words recommended for mobile CTR)</label>
+              <input type="text" id="thumb-hook-text" placeholder="बिना रहम सबको खत्म कर दिया!" />
             </div>
-            <button class="btn btn-primary" onclick="generateCustomThumbnail()">&#127912; Generate Thumbnail from
-              Selected Scene</button>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button class="btn btn-primary" onclick="generateCustomThumbnailNow(this)">&#9889; Instant Generate &amp; Preview Thumbnail</button>
+              <button class="btn" onclick="generateCustomThumbnail()">&#10133; Queue in Background</button>
+            </div>
 
             <hr style="border:none; border-top:1px solid var(--border-color); margin:18px 0;" />
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
@@ -702,8 +750,9 @@
       <div class="card" style="margin-top:16px;">
         <div class="card-header">
           <div class="card-title">&#128250; YouTube Batch Upload &amp; Staggered Scheduler (2–3+ Chapters)</div>
-          <div style="display:flex; gap:8px; align-items:center;">
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
             <span id="yt-auth-badge" class="badge" style="font-size:11px;">Checking YouTube OAuth...</span>
+            <button class="btn btn-sm" onclick="queueYouTubeReauth()" title="Re-authenticate YouTube OAuth token in your browser">&#128273; Reconnect OAuth</button>
             <button class="btn btn-sm btn-cyan" onclick="previewYouTubeBatch()">&#128065; Preview Schedule</button>
             <button class="btn btn-sm btn-primary" onclick="queueYouTubeBatchUpload()">&#128640; Upload &amp; Schedule Batch</button>
           </div>

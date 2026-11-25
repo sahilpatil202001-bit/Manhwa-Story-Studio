@@ -191,20 +191,32 @@ class SocialMediaDirector:
         # Bottom headline (Hindi or English hook)
         if bottom_headline:
             has_devanagari = any("\u0900" <= ch <= "\u097f" for ch in bottom_headline)
-            h_font = self._get_font(44 if has_devanagari else 42, is_hindi=has_devanagari, bold=True)
             clean_head = bottom_headline.strip()
             if len(clean_head) > 48:
                 clean_head = clean_head[:45] + "..."
-            hx = 44
-            hy = th - 145
-            draw.text(
-                (hx, hy),
-                clean_head,
-                font=h_font,
-                fill=(250, 204, 21),
-                stroke_width=3,
-                stroke_fill=(0, 0, 0),
-            )
+            if has_devanagari:
+                from manhwa_studio.studio_pro.thumbnail_designer import burn_harfbuzz_hindi_hook
+                hook_lines = self.thumb_designer._split_hook_lines(clean_head, max_words_total=7)
+                merged = burn_harfbuzz_hindi_hook(
+                    merged,
+                    hook_lines=hook_lines,
+                    line1_color=(250, 204, 21),
+                    line2_color=(255, 255, 255),
+                    glow_color=(225, 29, 72),
+                )
+                draw = ImageDraw.Draw(merged)
+            else:
+                h_font = self._get_font(42, is_hindi=False, bold=True)
+                hx = 44
+                hy = th - 145
+                draw.text(
+                    (hx, hy),
+                    clean_head,
+                    font=h_font,
+                    fill=(250, 204, 21),
+                    stroke_width=3,
+                    stroke_fill=(0, 0, 0),
+                )
 
         # Bottom sub-footer CTA
         if sub_footer:
@@ -376,10 +388,15 @@ class SocialMediaDirector:
         speed: float = 1.25,
         clip_duration: float = 45.0,
         start_offset: Optional[float] = None,
+        artwork_dir: Optional[Path] = None,
+        burn_first_frame_cover: bool = True,
     ) -> Path:
         """
         Convert a 16:9 chapter video climax window into a 9:16 Vertical (1080x1920)
         Instagram Reel / YouTube Short with GPU hardware encoding.
+        When `burn_first_frame_cover=True` and `artwork_dir` exists, generates a viral 9:16
+        cover thumbnail (`1080x1920`) and embeds it into the first 0.25s of the Short so
+        YouTube Shorts shelf / channel grid displays the high-CTR cover automatically!
         """
         output_reel_mp4.parent.mkdir(parents=True, exist_ok=True)
         auto_start, auto_dur = self.extract_climax_window(
@@ -388,25 +405,63 @@ class SocialMediaDirector:
         start_sec = start_offset if (start_offset is not None and start_offset >= 0) else auto_start
         dur_sec = min(175.0, max(15.0, clip_duration if clip_duration else auto_dur))
 
+        cover_path: Optional[Path] = None
+        if burn_first_frame_cover and artwork_dir and artwork_dir.exists():
+            try:
+                cover_path = output_reel_mp4.with_name("short_cover_9x16.jpg")
+                orig_sz = self.thumb_designer.target_size
+                try:
+                    self.thumb_designer.target_size = (1080, 1920)
+                    self.thumb_designer.generate_pro_thumbnail(
+                        artwork_dir=artwork_dir,
+                        manifest=manifest,
+                        output_file=cover_path,
+                        include_caption=True,
+                        style_preset="viral_hero",
+                        badge_override=f"CH {manifest.chapter} • #SHORTS",
+                    )
+                finally:
+                    self.thumb_designer.target_size = orig_sz
+            except Exception as e:
+                logger.warning(f"Could not generate 9:16 Short cover frame: {e}")
+                cover_path = None
+
         # Reframe 1920x1080 -> 1080x1920:
         # Background fills 1080x1920 with atmospheric blur; foreground scales center artwork to 1080 width
         # so the vertical webtoon panel fills the phone screen cleanly!
-        vf_complex = (
-            "[0:v]split=2[vbg][vfg];"
-            "[vbg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=25:5,eq=brightness=-0.18[bg];"
-            "[vfg]crop=1080:1080:420:0,scale=1080:1440:force_original_aspect_ratio=increase,crop=1080:1440[fg];"
-            "[bg][fg]overlay=0:(H-h)/2,"
-            f"fade=t=in:st=0:d=0.35,fade=t=out:st={max(1.0, dur_sec - 0.6):.2f}:d=0.6,format=yuv420p[outv];"
-            f"[0:a]afade=t=in:st=0:d=0.25,afade=t=out:st={max(1.0, dur_sec - 0.6):.2f}:d=0.6[outa]"
-        )
+        if cover_path and cover_path.exists():
+            vf_complex = (
+                "[0:v]split=2[vbg][vfg];"
+                "[vbg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=25:5,eq=brightness=-0.18[bg];"
+                "[vfg]crop=1080:1080:420:0,scale=1080:1440:force_original_aspect_ratio=increase,crop=1080:1440[fg];"
+                "[bg][fg]overlay=0:(H-h)/2[mainv];"
+                "[1:v]scale=1080:1920[cov];"
+                "[mainv][cov]overlay=0:0:enable='between(t,0,0.25)',"
+                f"fade=t=out:st={max(1.0, dur_sec - 0.6):.2f}:d=0.6,format=yuv420p[outv];"
+                f"[0:a]afade=t=in:st=0:d=0.25,afade=t=out:st={max(1.0, dur_sec - 0.6):.2f}:d=0.6[outa]"
+            )
+            extra_inputs = ["-i", str(cover_path)]
+        else:
+            vf_complex = (
+                "[0:v]split=2[vbg][vfg];"
+                "[vbg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=25:5,eq=brightness=-0.18[bg];"
+                "[vfg]crop=1080:1080:420:0,scale=1080:1440:force_original_aspect_ratio=increase,crop=1080:1440[fg];"
+                "[bg][fg]overlay=0:(H-h)/2,"
+                f"fade=t=in:st=0:d=0.35,fade=t=out:st={max(1.0, dur_sec - 0.6):.2f}:d=0.6,format=yuv420p[outv];"
+                f"[0:a]afade=t=in:st=0:d=0.25,afade=t=out:st={max(1.0, dur_sec - 0.6):.2f}:d=0.6[outa]"
+            )
+            extra_inputs = []
 
+        from manhwa_studio.studio_pro.audio_director import AudioDirector
+        ffmpeg_bin = AudioDirector._resolve_media_tool("ffmpeg")
         v_enc_args = get_video_encoder_args(quality=19, cpu_preset="fast", nvenc_preset="p4")
         cmd = [
-            "ffmpeg",
+            ffmpeg_bin,
             "-y",
             "-ss", f"{start_sec:.2f}",
             "-t", f"{dur_sec:.2f}",
             "-i", str(source_video),
+            *extra_inputs,
             "-filter_complex", vf_complex,
             "-map", "[outv]",
             "-map", "[outa]",
@@ -423,11 +478,12 @@ class SocialMediaDirector:
         if res.returncode != 0 and is_nvenc_available():
             logger.warning("NVENC Reel encode failed; retrying with CPU libx264...")
             cpu_cmd = [
-                "ffmpeg",
+                ffmpeg_bin,
                 "-y",
                 "-ss", f"{start_sec:.2f}",
                 "-t", f"{dur_sec:.2f}",
                 "-i", str(source_video),
+                *extra_inputs,
                 "-filter_complex", vf_complex,
                 "-map", "[outv]",
                 "-map", "[outa]",
@@ -544,6 +600,7 @@ class SocialMediaDirector:
                     speed=detected_speed,
                     clip_duration=reel_duration,
                     start_offset=reel_start_sec,
+                    artwork_dir=artwork_dir,
                 )
             except Exception as e:
                 logger.warning(f"Could not generate 9:16 Reel video: {e}")

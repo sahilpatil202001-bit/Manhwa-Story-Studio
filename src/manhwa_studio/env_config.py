@@ -134,6 +134,7 @@ class StudioEnvConfig(BaseModel):
     enable_ambient_aura: bool = Field(default=True)
     enable_scene_microfade: bool = Field(default=True)
     panel_layout: str = Field(default="hybrid")  # "hybrid", "wide_zoom", "dual_panel", "classic"
+    render_workers: int = Field(default=0)  # 0 = auto based on GPU/CPU
 
     # 4. Voice Synthesis & Audio Mastering
     default_male_voice: str = Field(default="gemini:Puck")
@@ -208,6 +209,7 @@ class StudioEnvConfig(BaseModel):
             enable_ambient_aura=_env_bool("STUDIO_ENABLE_AMBIENT_AURA", True),
             enable_scene_microfade=_env_bool("STUDIO_ENABLE_SCENE_MICROFADE", True),
             panel_layout=_env_str("STUDIO_PANEL_LAYOUT", "hybrid").lower(),
+            render_workers=max(0, min(8, _env_int("STUDIO_RENDER_WORKERS", 0))),
             default_male_voice=_env_str("STUDIO_DEFAULT_MALE_VOICE", "gemini:Puck"),
             default_female_voice=_env_str("STUDIO_DEFAULT_FEMALE_VOICE", "gemini:Puck"),
             min_scene_sec=max(1.0, _env_float("STUDIO_MIN_SCENE_SEC", 2.4)),
@@ -254,6 +256,7 @@ class StudioEnvConfig(BaseModel):
             "STUDIO_ENABLE_AMBIENT_AURA": "1" if self.enable_ambient_aura else "0",
             "STUDIO_ENABLE_SCENE_MICROFADE": "1" if self.enable_scene_microfade else "0",
             "STUDIO_PANEL_LAYOUT": self.panel_layout,
+            "STUDIO_RENDER_WORKERS": str(self.render_workers),
             "STUDIO_DEFAULT_MALE_VOICE": self.default_male_voice,
             "STUDIO_DEFAULT_FEMALE_VOICE": self.default_female_voice,
             "STUDIO_MIN_SCENE_SEC": str(self.min_scene_sec),

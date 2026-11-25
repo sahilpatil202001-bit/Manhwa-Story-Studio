@@ -81,8 +81,8 @@ PlayResY: {video_height}
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: AnimePop,{font_name},{font_sz},{st.primary_color},{st.secondary_color},{st.outline_color},{st.back_color},-1,0,0,0,100,100,1,0,1,{st.outline_width},{st.shadow_depth},2,60,60,{margin_v},1
-Style: SpeakerTag,{font_name},{int(font_sz * 0.7)},&H0000FFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,1,0,1,3,1,2,60,60,{tag_margin_v},1
+Style: AnimePop,{font_name},{font_sz},{st.primary_color},{st.secondary_color},{st.outline_color},{st.back_color},-1,0,0,0,100,100,0,0,1,{st.outline_width},{st.shadow_depth},2,60,60,{margin_v},1
+Style: SpeakerTag,{font_name},{int(font_sz * 0.7)},&H0000FFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,60,60,{tag_margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text

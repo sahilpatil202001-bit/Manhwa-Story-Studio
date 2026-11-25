@@ -1014,11 +1014,17 @@ def pro_thumbnail(
     project: Path = typer.Option(..., "--project", "-p", help="Project chapter directory path (e.g. data/projects/myst_might_mayhem/chapter_001)"),
     scene: Optional[str] = typer.Option(None, "--scene", "-s", help="Specific scene ID to feature (e.g. scene_090 or 90)"),
     panel: Optional[str] = typer.Option(None, "--panel", help="Specific panel file path or name (e.g. panel_090.webp)"),
-    captions: bool = typer.Option(False, "--captions", help="Include text badges and teaser captions (default: False for clean artwork)"),
+    second_panel: Optional[str] = typer.Option(None, "--second-panel", help="Optional second panel for split_vs or viral_card styles"),
+    captions: bool = typer.Option(True, "--captions/--no-captions", help="Include 3D viral Hindi hook, badges, and neon frame (default: True)"),
     hook: Optional[str] = typer.Option(None, "--hook", help="Custom Hindi teaser text (only used when --captions is enabled)"),
+    style: str = typer.Option("viral_hero", "--style", help="Layout preset: viral_hero, split_vs, recap_grid, viral_card"),
+    theme: str = typer.Option("auto", "--theme", help="Color theme: auto, crimson_fire, electric_blue, purple_demon, gold_imperial, emerald_poison"),
+    badge: Optional[str] = typer.Option(None, "--badge", help="Custom top-left badge text (e.g. 'CH 1-50 • FULL MOVIE')"),
+    series_title: Optional[str] = typer.Option(None, "--series-title", help="Custom series title watermark"),
+    aspect: str = typer.Option("16x9", "--aspect", "-a", help="Aspect ratio: 16x9 (1280x720 YouTube) or 9x16 (1080x1920 YouTube Shorts / IG Reels Cover)"),
     output: Optional[Path] = typer.Option(None, "--output", "-o", help="Custom output thumbnail JPG path"),
 ) -> None:
-    """Generate or re-generate a YouTube thumbnail from a specific scene without text clutter (clean artwork default)."""
+    """Generate a high-CTR viral YouTube thumbnail (16:9 or 9:16 Shorts/Reels cover) with 3D Hindi typography, neon aura, and multi-panel layouts."""
     from manhwa_studio.studio_pro.pro_pipeline import ProPipeline
     from manhwa_studio.story.script_writer import load_scene_manifest
 
@@ -1036,13 +1042,47 @@ def pro_thumbnail(
         include_captions=captions,
         custom_hook=hook,
         custom_output=output,
+        style_preset=style,
+        color_theme=theme,
+        badge_override=badge,
+        series_title_override=series_title,
+        second_panel=second_panel,
+        aspect=aspect,
     )
     console.print(Panel.fit(
         f"[bold green]Thumbnail Generated Successfully![/bold green]\n"
         f"• File: [cyan]{thumb.resolve()}[/cyan]\n"
-        f"• Mode: [magenta]{'With Captions' if captions else 'Clean Artwork (No text)'}[/magenta]\n"
+        f"• Aspect: [magenta]{aspect}[/magenta] | Style: [magenta]{style}[/magenta] | Theme: [magenta]{theme}[/magenta]\n"
+        f"• Mode: [magenta]{'Viral 3D Hook + Badges' if captions else 'Clean Artwork (No text)'}[/magenta]\n"
         f"• Scene / Panel: [yellow]{scene or panel or 'Auto-Detected Dramatic Climax'}[/yellow]",
         title="Pro Thumbnail Ready"
+    ))
+
+
+@app.command("channel-banner")
+def channel_banner(
+    title: str = typer.Option("MANHWA STORY STUDIO", "--title", "-t", help="Main 3D Channel Title"),
+    subtitle: str = typer.Option("HINDI • FULL MANHWA MOVIES & RECAPS", "--subtitle", "-s", help="Bottom glowing ribbon text"),
+    tagline: str = typer.Option("OVERPOWERED MC • MURIM • SYSTEM • DARK FANTASY", "--tagline", help="Top safe-zone tagline pill"),
+    theme: str = typer.Option("crimson_fire", "--theme", help="Color theme: crimson_fire, electric_blue, purple_demon, gold_imperial"),
+    output: Path = typer.Option(Path("exports/channel_banner_2560x1440.jpg"), "--output", "-o", help="Output 2560x1440 banner JPG path"),
+) -> None:
+    """Generate a 2560x1440 YouTube Channel Banner engineered for Desktop, Mobile & TV safe zones."""
+    from manhwa_studio.studio_pro.thumbnail_designer import generate_youtube_channel_banner
+
+    out = generate_youtube_channel_banner(
+        root_dir=Path.cwd(),
+        output_file=output,
+        channel_title=title,
+        subtitle_badge=subtitle,
+        tagline=tagline,
+        theme_name=theme,
+    )
+    console.print(Panel.fit(
+        f"[bold green]YouTube Channel Banner (2560x1440) Generated![/bold green]\n"
+        f"• File: [cyan]{out.resolve()}[/cyan]\n"
+        f"• Safe Zone: [yellow]1546x423 Mobile & Desktop Safe Area Centered[/yellow]",
+        title="YouTube Channel Banner Ready"
     ))
 
 

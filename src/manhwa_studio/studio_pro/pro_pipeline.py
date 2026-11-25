@@ -126,9 +126,14 @@ class ProPipeline:
         v_enc_args = get_video_encoder_args(quality=self.env_cfg.video_quality, cpu_preset="veryfast", nvenc_preset="p4")
         enc_label = "GPU (h264_nvenc)" if is_nvenc_available() else "CPU (libx264)"
 
+        from concurrent.futures import ThreadPoolExecutor, as_completed
         import hashlib
         import json as _json
+        import os
+        import sys
+        import time
         from manhwa_studio.studio_pro.audio_director import AudioDirector
+        from manhwa_studio.studio_pro.camera_director import prepare_clean_panel
 
         ffmpeg_bin = AudioDirector._resolve_media_tool("ffmpeg")
 
@@ -138,6 +143,7 @@ class ProPipeline:
         # Invalidate cached visual segments if layout, resolution, fps, panels, or scene durations changed
         sig_payload = _json.dumps(
             {
+                "render_v": 2,
                 "layout": panel_layout,
                 "fps": fps,
                 "tw": tw,
@@ -163,27 +169,69 @@ class ProPipeline:
             except Exception:
                 pass
 
-        from manhwa_studio.studio_pro.camera_director import prepare_clean_panel
-
         clean_cache_dir = segments_dir / "_clean_panels"
-        prepared_panels: List[Optional[tuple]] = []
-        for scene in manifest.scenes:
-            img_path = self.pm.artwork_dir / scene.image_file
-            if not img_path.exists():
-                prepared_panels.append(None)
-            elif panel_layout == "classic":
-                prepared_panels.append((img_path, (tw, th), (tw // 2, th // 2)))
-            else:
-                prepared_panels.append(prepare_clean_panel(img_path, clean_cache_dir))
+        prepared_panels: List[Optional[tuple]] = [None] * len(manifest.scenes)
+        if panel_layout == "classic":
+            for i, scene in enumerate(manifest.scenes):
+                img_path = self.pm.artwork_dir / scene.image_file
+                if img_path.exists():
+                    prepared_panels[i] = (img_path, (tw, th), (tw // 2, th // 2))
+        else:
+            clean_cache_dir.mkdir(parents=True, exist_ok=True)
+            unique_imgs: Dict[Path, Optional[tuple]] = {}
+            for scene in manifest.scenes:
+                img_path = self.pm.artwork_dir / scene.image_file
+                if img_path.exists() and img_path not in unique_imgs:
+                    unique_imgs[img_path] = None
+            if unique_imgs:
+                prep_workers = min(6, os.cpu_count() or 4, len(unique_imgs))
+                with ThreadPoolExecutor(max_workers=prep_workers) as prep_pool:
+                    future_map = {
+                        prep_pool.submit(prepare_clean_panel, p, clean_cache_dir): p
+                        for p in unique_imgs
+                    }
+                    for fut in as_completed(future_map):
+                        p = future_map[fut]
+                        unique_imgs[p] = fut.result()
+            for i, scene in enumerate(manifest.scenes):
+                img_path = self.pm.artwork_dir / scene.image_file
+                if img_path.exists():
+                    prepared_panels[i] = unique_imgs[img_path]
+
+        cpu_cores = os.cpu_count() or 4
+        use_gpu = is_nvenc_available()
+        if self.env_cfg.render_workers > 0:
+            max_workers = max(1, min(8, self.env_cfg.render_workers))
+        elif use_gpu:
+            max_workers = min(4, max(2, cpu_cores // 3))
+        else:
+            max_workers = min(4, max(1, cpu_cores // 4))
+        ffmpeg_threads = max(2, cpu_cores // max_workers)
+
+        if use_gpu and "torch" in sys.modules:
+            try:
+                sys.modules["torch"].cuda.empty_cache()
+            except Exception:
+                pass
 
         segment_paths: List[Path] = []
+        render_jobs: List[Dict[str, object]] = []
         logger.info(
-            f"Rendering {len(manifest.scenes)} visual segments ({tw}x{th}, layout={panel_layout}) via {enc_label}..."
+            f"Rendering {len(manifest.scenes)} visual segments ({tw}x{th}, layout={panel_layout}, workers={max_workers}) via {enc_label}..."
         )
 
         prev_valid_panel = None
         audio_cursor = 0.0
-        video_cursor = 0.0
+        prev_frame_end = 0
+        min_seg_frames = max(6, int(round(0.20 * fps)))
+        simple_bg = self.camera_director._build_fast_bg_chain(tw, th, brightness=-0.15)
+        simple_vf = (
+            f"split[bg_in][fg_in];"
+            f"{simple_bg}"
+            f"[fg_in]scale=w={tw}:h={th}:force_original_aspect_ratio=decrease[fg];"
+            f"[bg][fg]overlay=(W-w)/2:(H-h)/2,fps={fps}"
+        )
+
         for idx, scene in enumerate(manifest.scenes):
             sc_audio_dur = float(scene.actual_audio_duration or scene.duration)
             panel_info = prepared_panels[idx]
@@ -200,8 +248,12 @@ class ProPipeline:
             img_path = self.pm.artwork_dir / scene.image_file
             fallback_src = img_path if img_path.exists() else clean_p
             seg_file = segments_dir / f"seg_{idx:03d}_{scene.scene_id}.mp4"
+
             audio_cursor += sc_audio_dur
-            dur = max(0.20, audio_cursor - video_cursor)
+            target_frame_end = max(prev_frame_end + min_seg_frames, int(round(audio_cursor * fps)))
+            frame_count = target_frame_end - prev_frame_end
+            dur = frame_count / float(fps)
+            prev_frame_end = target_frame_end
 
             should_render = force_rebuild_segments or not (seg_file.exists() and seg_file.stat().st_size > 10000)
 
@@ -218,6 +270,16 @@ class ProPipeline:
                     if energy == "dialogue" and aspect < 0.95 and (idx % 3 != 0):
                         use_dual = True
 
+                simple_cmd = [
+                    ffmpeg_bin, "-y",
+                    "-framerate", str(fps), "-loop", "1", "-i", str(fallback_src),
+                    "-threads", str(ffmpeg_threads),
+                    "-frames:v", str(frame_count),
+                    "-vf", simple_vf,
+                    "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                    "-an", str(seg_file),
+                ]
+
                 if use_dual:
                     prev_p, prev_size, prev_focus = prev_valid_panel
                     active_side = "right" if (idx % 2 == 1) else "left"
@@ -233,96 +295,91 @@ class ProPipeline:
                     )
                     cmd = [
                         ffmpeg_bin, "-y",
-                        "-loop", "1", "-i", str(l_p),
-                        "-loop", "1", "-i", str(r_p),
-                        "-t", f"{dur:.4f}",
+                        "-framerate", str(fps), "-loop", "1", "-i", str(l_p),
+                        "-framerate", str(fps), "-loop", "1", "-i", str(r_p),
+                        "-threads", str(ffmpeg_threads),
+                        "-frames:v", str(frame_count),
                         "-filter_complex", fc_graph,
                         "-map", "[v_out]",
                         *v_enc_args,
-                        "-an",
-                        str(seg_file),
+                        "-an", str(seg_file),
                     ]
-                elif panel_layout == "classic":
-                    vf_filter = self.camera_director.build_ffmpeg_filter(scene, dur, fps=fps)
-                    cmd = [
+                    fallback_cmd = [
                         ffmpeg_bin, "-y",
-                        "-loop", "1", "-i", str(fallback_src),
-                        "-t", f"{dur:.4f}",
-                        "-vf", vf_filter,
-                        *v_enc_args,
-                        "-an",
-                        str(seg_file),
+                        "-framerate", str(fps), "-loop", "1", "-i", str(l_p),
+                        "-framerate", str(fps), "-loop", "1", "-i", str(r_p),
+                        "-threads", str(ffmpeg_threads),
+                        "-frames:v", str(frame_count),
+                        "-filter_complex", fc_graph,
+                        "-map", "[v_out]",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", str(self.env_cfg.video_quality), "-pix_fmt", "yuv420p",
+                        "-an", str(seg_file),
                     ]
                 else:
-                    vf_filter = self.camera_director.build_wide_zoom_filter(scene, size, focus, dur, fps=fps)
+                    single_src = fallback_src if panel_layout == "classic" else clean_p
+                    vf_filter = (
+                        self.camera_director.build_ffmpeg_filter(scene, dur, fps=fps)
+                        if panel_layout == "classic"
+                        else self.camera_director.build_wide_zoom_filter(scene, size, focus, dur, fps=fps)
+                    )
                     cmd = [
                         ffmpeg_bin, "-y",
-                        "-loop", "1", "-i", str(clean_p),
-                        "-t", f"{dur:.4f}",
+                        "-framerate", str(fps), "-loop", "1", "-i", str(single_src),
+                        "-threads", str(ffmpeg_threads),
+                        "-frames:v", str(frame_count),
                         "-vf", vf_filter,
                         *v_enc_args,
-                        "-an",
-                        str(seg_file),
+                        "-an", str(seg_file),
+                    ]
+                    fallback_cmd = [
+                        ffmpeg_bin, "-y",
+                        "-framerate", str(fps), "-loop", "1", "-i", str(single_src),
+                        "-threads", str(ffmpeg_threads),
+                        "-frames:v", str(frame_count),
+                        "-vf", vf_filter,
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", str(self.env_cfg.video_quality), "-pix_fmt", "yuv420p",
+                        "-an", str(seg_file),
                     ]
 
-                res = subprocess.run(cmd, capture_output=True, text=True)
-                if res.returncode != 0:
-                    err_msg = res.stderr[-300:].strip()
-                    logger.warning(f"Motion filter or GPU encode failed on {seg_file.name}, trying CPU fallback: {err_msg}")
-                    if use_dual:
-                        fallback_cmd = [
-                            ffmpeg_bin, "-y",
-                            "-loop", "1", "-i", str(l_p),
-                            "-loop", "1", "-i", str(r_p),
-                            "-t", f"{dur:.4f}",
-                            "-filter_complex", fc_graph,
-                            "-map", "[v_out]",
-                            "-c:v", "libx264", "-preset", "veryfast", "-crf", str(self.env_cfg.video_quality), "-pix_fmt", "yuv420p",
-                            "-an", str(seg_file),
-                        ]
-                        res_fb = subprocess.run(fallback_cmd, capture_output=True, text=True)
-                        if res_fb.returncode != 0:
-                            simple_vf = (
-                                f"split[bg_in][fg_in];"
-                                f"[bg_in]scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th},boxblur=25:5,eq=brightness=-0.15[bg];"
-                                f"[fg_in]scale=w={tw}:h={th}:force_original_aspect_ratio=decrease[fg];"
-                                f"[bg][fg]overlay=(W-w)/2:(H-h)/2,fps={fps}"
-                            )
-                            subprocess.run(
-                                [ffmpeg_bin, "-y", "-loop", "1", "-i", str(fallback_src), "-t", f"{dur:.4f}", "-vf", simple_vf, "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-an", str(seg_file)],
-                                capture_output=True, check=True,
-                            )
-                    else:
-                        fallback_cmd = [
-                            ffmpeg_bin, "-y", "-loop", "1", "-i", str(clean_p if panel_layout != "classic" else fallback_src),
-                            "-t", f"{dur:.4f}",
-                            "-vf", vf_filter,
-                            "-c:v", "libx264", "-preset", "veryfast", "-crf", str(self.env_cfg.video_quality), "-pix_fmt", "yuv420p",
-                            "-an", str(seg_file),
-                        ]
-                        res_fb = subprocess.run(fallback_cmd, capture_output=True, text=True)
-                        if res_fb.returncode != 0:
-                            simple_vf = (
-                                f"split[bg_in][fg_in];"
-                                f"[bg_in]scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th},boxblur=25:5,eq=brightness=-0.15[bg];"
-                                f"[fg_in]scale=w={tw}:h={th}:force_original_aspect_ratio=decrease[fg];"
-                                f"[bg][fg]overlay=(W-w)/2:(H-h)/2,fps={fps}"
-                            )
-                            subprocess.run(
-                                [ffmpeg_bin, "-y", "-loop", "1", "-i", str(fallback_src), "-t", f"{dur:.4f}", "-vf", simple_vf, "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-an", str(seg_file)],
-                                capture_output=True, check=True,
-                            )
+                render_jobs.append(
+                    {
+                        "seg_name": seg_file.name,
+                        "cmd": cmd,
+                        "fallback_cmd": fallback_cmd,
+                        "simple_cmd": simple_cmd,
+                    }
+                )
 
-            actual_seg_dur = _probe_seg_dur(seg_file, dur)
-            video_cursor += actual_seg_dur
             prev_valid_panel = panel_info
             segment_paths.append(seg_file)
-            if (idx + 1) % 25 == 0 or idx == len(manifest.scenes) - 1:
-                logger.info(f"Rendered [{idx + 1}/{len(manifest.scenes)}] visual segments.")
 
-        logger.info(
-            f"Visual timeline synced: video={video_cursor:.3f}s vs audio={audio_cursor:.3f}s (drift={video_cursor - audio_cursor:+.3f}s)"
-        )
+        def _run_segment_job(job: Dict[str, object]) -> None:
+            cmd = job["cmd"]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0 and use_gpu:
+                time.sleep(0.4)
+                res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                err_msg = res.stderr[-300:].strip()
+                logger.warning(f"Motion filter or GPU encode failed on {job['seg_name']}, trying CPU fallback: {err_msg}")
+                res_fb = subprocess.run(job["fallback_cmd"], capture_output=True, text=True)
+                if res_fb.returncode != 0:
+                    subprocess.run(job["simple_cmd"], capture_output=True, check=True)
+
+        total_jobs = len(render_jobs)
+        if total_jobs:
+            t_seg_start = time.monotonic()
+            active_workers = min(max_workers, total_jobs)
+            completed = 0
+            with ThreadPoolExecutor(max_workers=active_workers) as pool:
+                futures = [pool.submit(_run_segment_job, job) for job in render_jobs]
+                for fut in as_completed(futures):
+                    fut.result()
+                    completed += 1
+                    if completed % 25 == 0 and completed < total_jobs:
+                        logger.info(f"Rendered [{completed}/{total_jobs}] visual segments.")
+            elapsed_seg = time.monotonic() - t_seg_start
+            logger.info(f"Rendered [{total_jobs}/{total_jobs}] visual segments in {elapsed_seg:.1f}s ({active_workers} workers).")
 
         # Stitch visual segments into raw video
         concat_file = segments_dir / "concat_list.txt"
@@ -331,7 +388,7 @@ class ProPipeline:
 
         raw_video = self.pm.renders_dir / "raw_stitched.mp4"
         stitch_cmd = [
-            "ffmpeg", "-y",
+            ffmpeg_bin, "-y",
             "-f", "concat",
             "-safe", "0",
             "-i", str(concat_file),
@@ -340,12 +397,17 @@ class ProPipeline:
         ]
         subprocess.run(stitch_cmd, capture_output=True, check=True)
 
+        stitched_dur = _probe_seg_dur(raw_video, prev_frame_end / float(fps))
+        logger.info(
+            f"Visual timeline synced: video={stitched_dur:.3f}s ({prev_frame_end} frames) vs audio={audio_cursor:.3f}s (drift={stitched_dur - audio_cursor:+.3f}s)"
+        )
+
         # Mux master soundtrack and video (burn subtitles only if requested)
         if burn_subtitles and subtitles_file and subtitles_file.exists():
             logger.info(f"Burning kinetic subtitles and muxing master soundtrack into final export: {target_video.name}...")
             sub_escaped = subtitles_file.resolve().as_posix().replace(":", r"\:")
             burn_cmd = [
-                "ffmpeg", "-y",
+                ffmpeg_bin, "-y",
                 "-i", str(raw_video),
                 "-i", str(master_audio),
                 "-vf", f"ass='{sub_escaped}'",
@@ -406,26 +468,45 @@ class ProPipeline:
         include_captions: bool = False,
         custom_hook: Optional[str] = None,
         custom_output: Optional[Path] = None,
+        style_preset: str = "viral_hero",
+        color_theme: str = "auto",
+        badge_override: Optional[str] = None,
+        series_title_override: Optional[str] = None,
+        second_panel: Optional[Union[Path, str]] = None,
+        aspect: str = "16x9",
     ) -> Path:
-        """Execute Stage: Generate YouTube thumbnail from a key dramatic scene without text overlays."""
-        thumb_path = custom_output or (self.pm.project_dir / "reports" / "pro_thumbnail.jpg")
+        """Execute Stage: Generate YouTube thumbnail (16:9 horizontal or 9:16 vertical Shorts cover)."""
+        is_short = str(aspect).strip().lower() in ("9x16", "9:16", "short", "shorts", "vertical")
+        default_name = "pro_short_thumbnail_9x16.jpg" if is_short else "pro_thumbnail.jpg"
+        thumb_path = custom_output or (self.pm.project_dir / "reports" / default_name)
         hook_text = custom_hook or (manifest.scenes[0].narration_text if manifest.scenes else manifest.title)
-        self.thumbnail_designer.generate_pro_thumbnail(
-            artwork_dir=self.pm.artwork_dir,
-            manifest=manifest,
-            output_file=thumb_path,
-            hindi_hook=hook_text,
-            custom_panel=specific_panel,
-            custom_scene_id=specific_scene_id,
-            include_caption=include_captions,
-        )
+        orig_size = self.thumbnail_designer.target_size
+        try:
+            self.thumbnail_designer.target_size = (1080, 1920) if is_short else (1280, 720)
+            self.thumbnail_designer.generate_pro_thumbnail(
+                artwork_dir=self.pm.artwork_dir,
+                manifest=manifest,
+                output_file=thumb_path,
+                hindi_hook=hook_text,
+                custom_panel=specific_panel,
+                custom_scene_id=specific_scene_id,
+                include_caption=include_captions,
+                style_preset=style_preset,
+                color_theme=color_theme,
+                badge_override=badge_override,
+                series_title_override=series_title_override,
+                second_panel=second_panel,
+            )
+        finally:
+            self.thumbnail_designer.target_size = orig_size
 
         try:
             import shutil
             exports_dir = self.pm.project_dir / "exports"
             exports_dir.mkdir(parents=True, exist_ok=True)
             series_slug = manifest.series.replace(" ", "_").replace(",", "").lower()
-            shutil.copy2(thumb_path, exports_dir / f"{series_slug}_ch{manifest.chapter:03d}_thumbnail.jpg")
+            suffix = "short_thumbnail_9x16.jpg" if is_short else "thumbnail.jpg"
+            shutil.copy2(thumb_path, exports_dir / f"{series_slug}_ch{manifest.chapter:03d}_{suffix}")
         except Exception:
             pass
 

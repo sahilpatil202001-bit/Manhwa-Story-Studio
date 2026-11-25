@@ -576,21 +576,45 @@ def _import_google_youtube_clients():
 def authenticate_youtube(
     client_secrets_path: Optional[Path] = None,
     token_path: Path = DEFAULT_TOKEN_PATH,
+    interactive_reauth: bool = True,
 ):
     """
     Authenticate with YouTube Data API v3 using OAuth 2.0 and return an authorized `youtube` service.
-    Reuses and refreshes `config/youtube_token.json` when available.
+    Reuses and refreshes `config/youtube_token.json` when available, and automatically falls back to
+    the browser OAuth flow when the saved refresh token is expired or revoked (`invalid_grant`).
     """
     Request, Credentials, InstalledAppFlow, build, _ = _import_google_youtube_clients()
 
     creds = None
     if token_path.exists():
-        creds = Credentials.from_authorized_user_file(str(token_path), YOUTUBE_SCOPES)
+        try:
+            creds = Credentials.from_authorized_user_file(str(token_path), YOUTUBE_SCOPES)
+        except Exception as exc:
+            logger.warning(f"Could not parse existing YouTube token at {token_path}: {exc}")
+            creds = None
 
     if not creds or not creds.valid:
+        refreshed = False
         if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-        else:
+            try:
+                creds.refresh(Request())
+                refreshed = True
+            except Exception as exc:
+                logger.warning(
+                    f"YouTube OAuth token refresh failed ({exc}); removing stale token and re-authenticating..."
+                )
+                try:
+                    token_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                creds = None
+                if not interactive_reauth:
+                    raise RuntimeError(
+                        "YouTube OAuth token has expired or been revoked (invalid_grant). "
+                        "Run `.\\.venv\\Scripts\\python -m manhwa_studio.cli yt-auth` or click 'Reconnect YouTube OAuth' in the dashboard."
+                    ) from exc
+
+        if not refreshed:
             secrets_file = resolve_client_secrets_path(client_secrets_path)
             if not secrets_file:
                 raise FileNotFoundError(
@@ -599,7 +623,7 @@ def authenticate_youtube(
                     "  config/youtube_client_secrets.json"
                 )
             flow = InstalledAppFlow.from_client_secrets_file(str(secrets_file), YOUTUBE_SCOPES)
-            creds = flow.run_local_server(port=0)
+            creds = flow.run_local_server(port=0, prompt="consent")
 
         token_path.parent.mkdir(parents=True, exist_ok=True)
         token_path.write_text(creds.to_json(), encoding="utf-8")
@@ -832,6 +856,7 @@ def discover_chapter_short_item(
                 manifest=manifest,
                 speed=speed,
                 clip_duration=short_duration,
+                artwork_dir=chapter_dir / "artwork",
             )
     kit_candidates = [
         chapter_dir / "reports" / "youtube_upload_kit.txt",
@@ -1271,191 +1296,6 @@ def run_marathon_upload(
     )
 
 
-def _parse_marathon_filename(marathon_path: Path) -> Tuple[str, int, int]:
-    """Extract (series_slug, ch_start, ch_end) from a marathon MP4 filename."""
-    stem = marathon_path.stem
-    m = re.match(r"^(.+?)_(?:marathon_)?ch(\d+)_to_ch(\d+)", stem, flags=re.IGNORECASE)
-    if m:
-        return m.group(1), int(m.group(2)), int(m.group(3))
-    m2 = re.match(r"^(.+?)_ch(\d+)", stem, flags=re.IGNORECASE)
-    if m2:
-        ch = int(m2.group(2))
-        return m2.group(1), ch, ch
-    return stem, 1, 1
-
-
-def _parse_raw_timestamps_file(text: str) -> List[Tuple[str, str]]:
-    """Extract (MM:SS or HH:MM:SS, label) pairs from a `.timestamps.txt` file."""
-    pairs: List[Tuple[str, str]] = []
-    for line in text.splitlines():
-        m = re.match(r"^\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*[-–]\s*(.+?)\s*$", line)
-        if m:
-            pairs.append((m.group(1), m.group(2)))
-    return pairs
-
-
-def is_marathon_uploaded(marathon_path: Path, history_path: Path = DEFAULT_HISTORY_PATH) -> bool:
-    """Return True if this marathon filename has already been uploaded/scheduled."""
-    history = load_upload_history(history_path)
-    target_name = marathon_path.name
-    for row in history:
-        if row.get("video_type") == "marathon" and row.get("status") in ("scheduled", "uploaded", "public"):
-            recorded = Path(str(row.get("video_path", ""))).name
-            if recorded == target_name:
-                return True
-    return False
-
-
-def discover_marathon_upload_item(
-    marathon_path: Path,
-    series_slug: Optional[str] = None,
-    title_index: int = 0,
-    projects_base_dir: Optional[Path] = None,
-    auto_generate_kit: bool = True,
-) -> UploadItem:
-    """
-    Discover a compiled Marathon MP4 and build/parse its viral Title, SEO Description,
-    Clickable Timeline Timestamps, Hashtags, Tags, and Thumbnail.
-    """
-    if not marathon_path.exists():
-        raise FileNotFoundError(f"Marathon video not found: {marathon_path}")
-
-    parsed_slug, ch_start, ch_end = _parse_marathon_filename(marathon_path)
-    slug = series_slug or parsed_slug
-    profile = _load_series_profile(slug)
-
-    thumb_candidates: List[Path] = [
-        marathon_path.with_suffix(".jpg"),
-        marathon_path.with_suffix(".png"),
-    ]
-    thumbs_dir = Path("exports") / "thumbnails"
-    if thumbs_dir.exists():
-        thumb_candidates.extend(sorted(thumbs_dir.glob(f"*{slug}*youtube_thumbnail*.jpg")))
-        thumb_candidates.extend(sorted(thumbs_dir.glob(f"*{slug}*thumbnail*.jpg")))
-    base_dir = projects_base_dir or (Path("data") / "projects")
-    thumb_candidates.append(base_dir / slug / f"chapter_{ch_start:03d}" / "reports" / "pro_thumbnail.jpg")
-    thumbnail_path = next((t for t in thumb_candidates if t.exists() and t.is_file()), None)
-
-    kit_candidates = [
-        marathon_path.with_suffix(".youtube_kit.txt"),
-        marathon_path.with_suffix(".timestamps.txt"),
-    ]
-    kit_path = next((k for k in kit_candidates if k.exists() and k.is_file()), None)
-
-    parsed = ParsedYouTubeMetadata()
-    if kit_path is not None:
-        raw_text = kit_path.read_text(encoding="utf-8")
-        if "VIRAL MARATHON TITLES" in raw_text or "RECOMMENDED HIGH-CTR TITLES" in raw_text:
-            parsed = parse_youtube_kit_text(raw_text)
-        else:
-            ts_pairs = _parse_raw_timestamps_file(raw_text)
-            if auto_generate_kit:
-                kit_out = marathon_path.with_suffix(".youtube_kit.txt")
-                kit_gen = YouTubeKitGenerator(profile)
-                kit_path = kit_gen.build_marathon_youtube_kit(
-                    chapter_nums=list(range(ch_start, ch_end + 1)),
-                    timestamps=ts_pairs,
-                    output_txt_file=kit_out,
-                )
-                parsed = parse_youtube_kit_text(kit_path.read_text(encoding="utf-8"))
-
-    if kit_path is None and auto_generate_kit:
-        kit_out = marathon_path.with_suffix(".youtube_kit.txt")
-        kit_gen = YouTubeKitGenerator(profile)
-        kit_path = kit_gen.build_marathon_youtube_kit(
-            chapter_nums=list(range(ch_start, ch_end + 1)),
-            timestamps=[("00:00", f"Chapter {ch_start}: The Story Begins 🔥")],
-            output_txt_file=kit_out,
-        )
-        parsed = parse_youtube_kit_text(kit_path.read_text(encoding="utf-8"))
-
-    if parsed.titles:
-        idx = min(max(0, title_index), len(parsed.titles) - 1)
-        raw_title = parsed.titles[idx]
-    else:
-        raw_title = f"Sabne Use Kamzor Samjha Par Wo Asli Demon Nikla! 🔥 | {profile.series_name} Ch {ch_start}–{ch_end} Full Movie in Hindi"
-
-    title = truncate_youtube_title(raw_title, max_len=100)
-    description = normalize_description(
-        parsed.description
-        or f"🔥 {profile.series_name} (Chapters {ch_start} to {ch_end}) Full Movie Explained in Hindi | Manhwa Marathon",
-        series_name=profile.series_name,
-        chapter=ch_start,
-    )
-    tags = fit_youtube_tags(
-        parsed.tags
-        or [
-            f"{profile.series_name.lower()} full movie in hindi",
-            f"{profile.series_name.lower()} chapter {ch_start} to {ch_end} in hindi",
-            "manhwa full movie in hindi",
-            "manhwa marathon hindi",
-            "manhwa recap in hindi",
-        ]
-    )
-    timestamps = re.findall(r"^\d{1,2}:\d{2}(?::\d{2})?\s*[-–].+$", description, flags=re.MULTILINE)
-    hashtags = re.findall(r"#\w+", description)
-
-    return UploadItem(
-        series_slug=slug,
-        series_name=profile.series_name,
-        chapter=ch_start,
-        video_path=marathon_path,
-        thumbnail_path=thumbnail_path,
-        kit_path=kit_path,
-        title=title,
-        description=description,
-        tags=tags,
-        timestamps=timestamps,
-        hashtags=hashtags,
-        title_index=title_index,
-        is_marathon=True,
-    )
-
-
-def run_marathon_upload(
-    marathon_path: Path,
-    series_slug: Optional[str] = None,
-    publish_at: Optional[datetime] = None,
-    slots: Optional[Sequence[str]] = None,
-    title_index: int = 0,
-    category_id: str = "24",
-    language: str = "hi",
-    playlist_id: Optional[str] = None,
-    skip_uploaded: bool = True,
-    dry_run: bool = False,
-    client_secrets_path: Optional[Path] = None,
-    token_path: Path = DEFAULT_TOKEN_PATH,
-    history_path: Path = DEFAULT_HISTORY_PATH,
-    projects_base_dir: Optional[Path] = None,
-) -> List[ScheduledUploadResult]:
-    """Upload and schedule a single compiled Marathon Movie MP4 with full SEO Kit & Timestamps."""
-    if skip_uploaded and is_marathon_uploaded(marathon_path, history_path=history_path):
-        logger.info(f"Marathon '{marathon_path.name}' is already in upload history; skipping.")
-        return []
-
-    item = discover_marathon_upload_item(
-        marathon_path=marathon_path,
-        series_slug=series_slug,
-        title_index=title_index,
-        projects_base_dir=projects_base_dir,
-    )
-    return _execute_batch_upload(
-        items=[item],
-        series_slug=item.series_slug,
-        video_type="marathon",
-        slots=slots or ["18:00"],
-        interval_hours=1.0 if publish_at is not None else None,
-        start_at=publish_at,
-        category_id=category_id,
-        language=language,
-        playlist_id=playlist_id,
-        dry_run=dry_run,
-        client_secrets_path=client_secrets_path,
-        token_path=token_path,
-        history_path=history_path,
-    )
-
-
 def run_shorts_batch_upload(
     series_slug: str,
     chapters: Optional[Sequence[int]] = None,
@@ -1523,187 +1363,3 @@ def run_shorts_batch_upload(
         history_path=history_path,
     )
 
-
-def _parse_marathon_filename(marathon_path: Path) -> Tuple[str, int, int]:
-    """Extract (series_slug, ch_start, ch_end) from a marathon MP4 filename."""
-    stem = marathon_path.stem
-    m = re.match(r"^(.+?)_(?:marathon_)?ch(\d+)_to_ch(\d+)", stem, flags=re.IGNORECASE)
-    if m:
-        return m.group(1), int(m.group(2)), int(m.group(3))
-    m2 = re.match(r"^(.+?)_ch(\d+)", stem, flags=re.IGNORECASE)
-    if m2:
-        ch = int(m2.group(2))
-        return m2.group(1), ch, ch
-    return stem, 1, 1
-
-
-def _parse_raw_timestamps_file(text: str) -> List[Tuple[str, str]]:
-    """Extract (MM:SS or HH:MM:SS, label) pairs from a `.timestamps.txt` file."""
-    pairs: List[Tuple[str, str]] = []
-    for line in text.splitlines():
-        m = re.match(r"^\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*[-–]\s*(.+?)\s*$", line)
-        if m:
-            pairs.append((m.group(1), m.group(2)))
-    return pairs
-
-
-def is_marathon_uploaded(marathon_path: Path, history_path: Path = DEFAULT_HISTORY_PATH) -> bool:
-    """Return True if this marathon filename has already been uploaded/scheduled."""
-    history = load_upload_history(history_path)
-    target_name = marathon_path.name
-    for row in history:
-        if row.get("video_type") == "marathon" and row.get("status") in ("scheduled", "uploaded", "public"):
-            recorded = Path(str(row.get("video_path", ""))).name
-            if recorded == target_name:
-                return True
-    return False
-
-
-def discover_marathon_upload_item(
-    marathon_path: Path,
-    series_slug: Optional[str] = None,
-    title_index: int = 0,
-    projects_base_dir: Optional[Path] = None,
-    auto_generate_kit: bool = True,
-) -> UploadItem:
-    """
-    Discover a compiled Marathon MP4 and build/parse its viral Title, SEO Description,
-    Clickable Timeline Timestamps, Hashtags, Tags, and Thumbnail.
-    """
-    if not marathon_path.exists():
-        raise FileNotFoundError(f"Marathon video not found: {marathon_path}")
-
-    parsed_slug, ch_start, ch_end = _parse_marathon_filename(marathon_path)
-    slug = series_slug or parsed_slug
-    profile = _load_series_profile(slug)
-
-    thumb_candidates: List[Path] = [
-        marathon_path.with_suffix(".jpg"),
-        marathon_path.with_suffix(".png"),
-    ]
-    thumbs_dir = Path("exports") / "thumbnails"
-    if thumbs_dir.exists():
-        thumb_candidates.extend(sorted(thumbs_dir.glob(f"*{slug}*youtube_thumbnail*.jpg")))
-        thumb_candidates.extend(sorted(thumbs_dir.glob(f"*{slug}*thumbnail*.jpg")))
-    base_dir = projects_base_dir or (Path("data") / "projects")
-    thumb_candidates.append(base_dir / slug / f"chapter_{ch_start:03d}" / "reports" / "pro_thumbnail.jpg")
-    thumbnail_path = next((t for t in thumb_candidates if t.exists() and t.is_file()), None)
-
-    kit_candidates = [
-        marathon_path.with_suffix(".youtube_kit.txt"),
-        marathon_path.with_suffix(".timestamps.txt"),
-    ]
-    kit_path = next((k for k in kit_candidates if k.exists() and k.is_file()), None)
-
-    parsed = ParsedYouTubeMetadata()
-    if kit_path is not None:
-        raw_text = kit_path.read_text(encoding="utf-8")
-        if "VIRAL MARATHON TITLES" in raw_text or "RECOMMENDED HIGH-CTR TITLES" in raw_text:
-            parsed = parse_youtube_kit_text(raw_text)
-        else:
-            ts_pairs = _parse_raw_timestamps_file(raw_text)
-            if auto_generate_kit:
-                kit_out = marathon_path.with_suffix(".youtube_kit.txt")
-                kit_gen = YouTubeKitGenerator(profile)
-                kit_path = kit_gen.build_marathon_youtube_kit(
-                    chapter_nums=list(range(ch_start, ch_end + 1)),
-                    timestamps=ts_pairs,
-                    output_txt_file=kit_out,
-                )
-                parsed = parse_youtube_kit_text(kit_path.read_text(encoding="utf-8"))
-
-    if kit_path is None and auto_generate_kit:
-        kit_out = marathon_path.with_suffix(".youtube_kit.txt")
-        kit_gen = YouTubeKitGenerator(profile)
-        kit_path = kit_gen.build_marathon_youtube_kit(
-            chapter_nums=list(range(ch_start, ch_end + 1)),
-            timestamps=[("00:00", f"Chapter {ch_start}: The Story Begins 🔥")],
-            output_txt_file=kit_out,
-        )
-        parsed = parse_youtube_kit_text(kit_path.read_text(encoding="utf-8"))
-
-    if parsed.titles:
-        idx = min(max(0, title_index), len(parsed.titles) - 1)
-        raw_title = parsed.titles[idx]
-    else:
-        raw_title = f"Sabne Use Kamzor Samjha Par Wo Asli Demon Nikla! 🔥 | {profile.series_name} Ch {ch_start}–{ch_end} Full Movie in Hindi"
-
-    title = truncate_youtube_title(raw_title, max_len=100)
-    description = normalize_description(
-        parsed.description
-        or f"🔥 {profile.series_name} (Chapters {ch_start} to {ch_end}) Full Movie Explained in Hindi | Manhwa Marathon",
-        series_name=profile.series_name,
-        chapter=ch_start,
-    )
-    tags = fit_youtube_tags(
-        parsed.tags
-        or [
-            f"{profile.series_name.lower()} full movie in hindi",
-            f"{profile.series_name.lower()} chapter {ch_start} to {ch_end} in hindi",
-            "manhwa full movie in hindi",
-            "manhwa marathon hindi",
-            "manhwa recap in hindi",
-        ]
-    )
-    timestamps = re.findall(r"^\d{1,2}:\d{2}(?::\d{2})?\s*[-–].+$", description, flags=re.MULTILINE)
-    hashtags = re.findall(r"#\w+", description)
-
-    return UploadItem(
-        series_slug=slug,
-        series_name=profile.series_name,
-        chapter=ch_start,
-        video_path=marathon_path,
-        thumbnail_path=thumbnail_path,
-        kit_path=kit_path,
-        title=title,
-        description=description,
-        tags=tags,
-        timestamps=timestamps,
-        hashtags=hashtags,
-        title_index=title_index,
-        is_marathon=True,
-    )
-
-
-def run_marathon_upload(
-    marathon_path: Path,
-    series_slug: Optional[str] = None,
-    publish_at: Optional[datetime] = None,
-    slots: Optional[Sequence[str]] = None,
-    title_index: int = 0,
-    category_id: str = "24",
-    language: str = "hi",
-    playlist_id: Optional[str] = None,
-    skip_uploaded: bool = True,
-    dry_run: bool = False,
-    client_secrets_path: Optional[Path] = None,
-    token_path: Path = DEFAULT_TOKEN_PATH,
-    history_path: Path = DEFAULT_HISTORY_PATH,
-    projects_base_dir: Optional[Path] = None,
-) -> List[ScheduledUploadResult]:
-    """Upload and schedule a single compiled Marathon Movie MP4 with full SEO Kit & Timestamps."""
-    if skip_uploaded and is_marathon_uploaded(marathon_path, history_path=history_path):
-        logger.info(f"Marathon '{marathon_path.name}' is already in upload history; skipping.")
-        return []
-
-    item = discover_marathon_upload_item(
-        marathon_path=marathon_path,
-        series_slug=series_slug,
-        title_index=title_index,
-        projects_base_dir=projects_base_dir,
-    )
-    return _execute_batch_upload(
-        items=[item],
-        series_slug=item.series_slug,
-        video_type="marathon",
-        slots=slots or ["18:00"],
-        interval_hours=1.0 if publish_at is not None else None,
-        start_at=publish_at,
-        category_id=category_id,
-        language=language,
-        playlist_id=playlist_id,
-        dry_run=dry_run,
-        client_secrets_path=client_secrets_path,
-        token_path=token_path,
-        history_path=history_path,
-    )

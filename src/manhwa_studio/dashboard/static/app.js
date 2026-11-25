@@ -1825,32 +1825,110 @@ async function removeEnvGeminiKey(keyId, masked) {
 }
 
 function selectSceneForThumbnail(sceneId, panelFile, narrationText) {
+  const curPrimary = document.getElementById("thumb-panel-file")?.value.trim();
+  const styleVal = document.getElementById("thumb-style-preset")?.value || "viral_hero";
+  if (curPrimary && (styleVal === "split_vs" || styleVal === "viral_card") && curPrimary !== panelFile) {
+    const secEl = document.getElementById("thumb-second-panel");
+    if (secEl && !secEl.value) {
+      secEl.value = panelFile;
+      showToast(`Set 2nd Panel to ${panelFile} (Primary: ${curPrimary})`);
+      return;
+    }
+  }
   document.getElementById("thumb-scene-id").value = sceneId;
   document.getElementById("thumb-panel-file").value = panelFile;
   if (!document.getElementById("thumb-hook-text").value && narrationText) {
-    document.getElementById("thumb-hook-text").value = narrationText.slice(0, 60);
+    document.getElementById("thumb-hook-text").value = narrationText.slice(0, 48);
   }
   showToast(`Selected ${sceneId} (${panelFile}) for Thumbnail`);
 }
 
-async function generateCustomThumbnail() {
+function _collectThumbnailFormPayload() {
   const slug = document.getElementById("studio-series-select").value;
   const ch = parseInt(document.getElementById("studio-chapter-select").value, 10);
-  const scene = document.getElementById("thumb-scene-id").value.trim();
-  const panel = document.getElementById("thumb-panel-file").value.trim();
-  const captions = document.getElementById("thumb-captions").checked;
-  const hook = document.getElementById("thumb-hook-text").value.trim();
-
-  const res = await apiPost("/api/jobs/enqueue", {
-    action: "pro-thumbnail",
+  return {
     series_slug: slug,
     series_name: slug,
     chapter: ch,
-    scene: scene,
-    panel: panel,
-    captions: captions,
-    hook: hook,
-  });
+    aspect: document.getElementById("thumb-aspect-ratio")?.value || "16x9",
+    scene: document.getElementById("thumb-scene-id")?.value.trim() || "",
+    panel: document.getElementById("thumb-panel-file")?.value.trim() || "",
+    second_panel: document.getElementById("thumb-second-panel")?.value.trim() || "",
+    captions: document.getElementById("thumb-captions")?.checked ?? true,
+    hook: document.getElementById("thumb-hook-text")?.value.trim() || "",
+    style: document.getElementById("thumb-style-preset")?.value || "viral_hero",
+    theme: document.getElementById("thumb-color-theme")?.value || "auto",
+    badge: document.getElementById("thumb-badge-text")?.value.trim() || "",
+    series_title: document.getElementById("thumb-series-title")?.value.trim() || "",
+  };
+}
+
+async function generateCustomThumbnailNow(btnEl) {
+  const payload = _collectThumbnailFormPayload();
+  if (!payload.series_slug || isNaN(payload.chapter)) {
+    showToast("Select a series and chapter first!");
+    return;
+  }
+  const origHtml = btnEl ? btnEl.innerHTML : "";
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "⏳ Rendering Viral Thumbnail...";
+  }
+  try {
+    const res = await apiPost("/api/studio/generate-thumbnail", payload);
+    if (res && res.ok && res.thumbnail_path) {
+      const thumbBox = document.getElementById("studio-thumb-preview");
+      if (thumbBox) {
+        thumbBox.innerHTML = `<img src="/api/media?path=${encodeURIComponent(
+          res.thumbnail_path
+        )}&t=${Date.now()}" style="max-width:100%; max-height:300px; object-fit:contain;" />`;
+      }
+      showToast("Viral YouTube Thumbnail generated!");
+    } else {
+      showToast(`Thumbnail error: ${res?.error || "Failed"}`);
+    }
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.innerHTML = origHtml;
+    }
+  }
+}
+
+async function generateChannelBannerNow(btnEl) {
+  const theme = document.getElementById("thumb-color-theme")?.value || "crimson_fire";
+  const origHtml = btnEl ? btnEl.innerHTML : "";
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "⏳ Building 2560x1440 Banner...";
+  }
+  try {
+    const res = await apiPost("/api/studio/generate-banner", {
+      theme: theme === "auto" ? "crimson_fire" : theme,
+    });
+    if (res && res.ok && res.banner_path) {
+      const thumbBox = document.getElementById("studio-thumb-preview");
+      if (thumbBox) {
+        thumbBox.innerHTML = `<img src="/api/media?path=${encodeURIComponent(
+          res.banner_path
+        )}&t=${Date.now()}" style="max-width:100%; max-height:300px; object-fit:contain;" />`;
+      }
+      showToast(`Saved 2560x1440 Channel Banner to ${res.banner_path}!`);
+    } else {
+      showToast(`Banner error: ${res?.error || "Failed"}`);
+    }
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.innerHTML = origHtml;
+    }
+  }
+}
+
+async function generateCustomThumbnail() {
+  const payload = _collectThumbnailFormPayload();
+  payload.action = "pro-thumbnail";
+  const res = await apiPost("/api/jobs/enqueue", payload);
   if (res.ok) {
     showToast("Thumbnail generation job queued!");
     setTimeout(() => loadStudioChapter(), 3000);
@@ -2429,6 +2507,16 @@ async function loadYouTubeAuthStatus() {
     renderYouTubeHistory(data.history || []);
   } catch (e) {
     badge.textContent = "YouTube Status Unavailable";
+  }
+}
+
+async function queueYouTubeReauth() {
+  const res = await apiPost("/api/jobs/enqueue", { action: "yt-auth" });
+  if (res.ok) {
+    showToast("Started YouTube OAuth login — complete sign-in in the browser window that opens!");
+    await refreshAll();
+  } else {
+    showToast(`YouTube Auth Error: ${res.error || "Failed"}`);
   }
 }
 

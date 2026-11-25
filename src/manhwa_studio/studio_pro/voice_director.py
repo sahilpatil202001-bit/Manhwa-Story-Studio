@@ -590,23 +590,59 @@ class VoiceDirector:
             return cls._F5_HINDI_MODEL
 
         cache_root = Path.cwd() / ".cache"
-        os.environ.setdefault("HF_HOME", str(cache_root / "huggingface"))
+        hf_home = cache_root / "huggingface"
+        hf_hub_cache = str(hf_home / "hub")
+        os.environ.setdefault("HF_HOME", str(hf_home))
         os.environ.setdefault("TORCH_HOME", str(cache_root / "torch"))
 
+        import gc
         import torch
+        import safetensors.torch as _st
         from huggingface_hub import hf_hub_download
         from f5_tts.api import F5TTS
 
+        def _cached_hf_download(repo_id: str, filename: str) -> str:
+            try:
+                return hf_hub_download(repo_id, filename, cache_dir=hf_hub_cache, local_files_only=True)
+            except Exception:
+                return hf_hub_download(repo_id, filename, cache_dir=hf_hub_cache)
+
         device = "cuda" if torch.cuda.is_available() else "cpu"
         logger.info(f"Loading SPRINGLab/F5-Hindi-24KHz (F5TTS_Small) on {device}...")
-        ckpt = hf_hub_download("SPRINGLab/F5-Hindi-24KHz", "model_2500000.safetensors")
-        vocab = hf_hub_download("SPRINGLab/F5-Hindi-24KHz", "vocab.txt")
-        cls._F5_HINDI_MODEL = F5TTS(
-            model="F5TTS_Small",
-            ckpt_file=ckpt,
-            vocab_file=vocab,
-            device=device,
-        )
+        ckpt = _cached_hf_download("SPRINGLab/F5-Hindi-24KHz", "model_2500000.safetensors")
+        vocab = _cached_hf_download("SPRINGLab/F5-Hindi-24KHz", "vocab.txt")
+
+        gc.collect()
+        if device == "cuda":
+            torch.cuda.empty_cache()
+
+        # Load safetensors weights on CPU before model.load_state_dict copies them to CUDA.
+        # Avoids Windows WDDM/VRAM invalid-storage crashes when F5TTS+Vocos already occupy CUDA.
+        _orig_load_file = _st.load_file
+
+        def _safe_cpu_load_file(filename, device="cpu", *args, **kwargs):
+            try:
+                return _orig_load_file(filename, device="cpu", *args, **kwargs)
+            except RuntimeError as exc:
+                logger.warning(
+                    f"safetensors mmap CPU load failed ({exc}); retrying pure-bytes CPU load..."
+                )
+                return _st.load(Path(filename).read_bytes())
+
+        _st.load_file = _safe_cpu_load_file
+        try:
+            cls._F5_HINDI_MODEL = F5TTS(
+                model="F5TTS_Small",
+                ckpt_file=ckpt,
+                vocab_file=vocab,
+                device=device,
+                hf_cache_dir=hf_hub_cache,
+            )
+        finally:
+            _st.load_file = _orig_load_file
+            if device == "cuda":
+                torch.cuda.empty_cache()
+
         return cls._F5_HINDI_MODEL
 
     @staticmethod
