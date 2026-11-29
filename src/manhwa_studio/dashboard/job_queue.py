@@ -64,6 +64,15 @@ class JobRecord:
         return ".\\.venv\\Scripts\\python -m manhwa_studio.cli " + " ".join(quoted)
 
     def to_dict(self, include_logs: bool = False) -> Dict[str, Any]:
+        elapsed_sec: Optional[int] = None
+        if self.started_at:
+            try:
+                t0 = datetime.datetime.fromisoformat(self.started_at)
+                t1 = datetime.datetime.fromisoformat(self.completed_at) if self.completed_at else datetime.datetime.now()
+                elapsed_sec = max(0, int((t1 - t0).total_seconds()))
+            except Exception:
+                elapsed_sec = None
+
         d = {
             "job_id": self.job_id,
             "job_type": self.job_type,
@@ -78,6 +87,7 @@ class JobRecord:
             "created_at": self.created_at,
             "started_at": self.started_at,
             "completed_at": self.completed_at,
+            "elapsed_sec": elapsed_sec,
             "return_code": self.return_code,
             "pid": self.pid,
             "log_tail": list(self.logs)[-8:] if self.logs else [],
@@ -184,7 +194,8 @@ class JobQueueManager:
                 ps_cmd = (
                     "Get-CimInstance Win32_Process -Filter \"Name LIKE 'python%'\" | "
                     "Where-Object { $_.CommandLine -like '*manhwa_studio.cli*' } | "
-                    "Select-Object ProcessId, CommandLine, CreationDate | ConvertTo-Json -Compress"
+                    "Select-Object ProcessId, CommandLine, @{n='ElapsedSec';e={[int]((Get-Date) - $_.CreationDate).TotalSeconds}} | "
+                    "ConvertTo-Json -Compress"
                 )
                 res = subprocess.run(
                     ["powershell", "-NoProfile", "-Command", ps_cmd],
@@ -193,12 +204,15 @@ class JobQueueManager:
                     timeout=4,
                 )
                 if res.returncode == 0 and res.stdout.strip():
+                    import re as _re
+
                     data = json.loads(res.stdout.strip())
                     if isinstance(data, dict):
                         data = [data]
                     for proc in data:
                         pid = int(proc.get("ProcessId", 0))
                         cmd_line = str(proc.get("CommandLine") or "")
+                        elapsed_sec = max(0, int(proc.get("ElapsedSec") or 0))
                         if pid == my_pid or pid in managed_pids:
                             continue
                         if "dashboard" in cmd_line:
@@ -216,12 +230,33 @@ class JobQueueManager:
                         if subcommand in ("process-inbox", "clean-chapters", "create-script", "slice-strips"):
                             lane = "script"
 
+                        series_slug = None
+                        chapters: List[int] = []
+                        m_proj = _re.search(r"data[/\\]+projects[/\\]+([^/\\\s\"']+)[/\\]+chapter_0*(\d+)", args_tail)
+                        if m_proj:
+                            series_slug = m_proj.group(1).strip()
+                            chapters = [int(m_proj.group(2))]
+                        else:
+                            m_ser = _re.search(r"--series\s+[\"']?([^\"'\s]+)", args_tail)
+                            if m_ser:
+                                series_slug = m_ser.group(1).strip().lower().replace(" ", "_")
+                            m_cs = _re.search(r"--chapter-start\s+(\d+)", args_tail)
+                            m_ce = _re.search(r"--chapter-end\s+(\d+)", args_tail)
+                            m_ch = _re.search(r"--chapter\s+(\d+)", args_tail)
+                            if m_cs and m_ce:
+                                chapters = list(range(int(m_cs.group(1)), int(m_ce.group(1)) + 1))
+                            elif m_ch:
+                                chapters = [int(m_ch.group(1))]
+
                         external_list.append({
                             "pid": pid,
                             "subcommand": subcommand,
                             "lane": lane,
                             "command_line": cmd_line,
                             "args_summary": args_tail,
+                            "elapsed_sec": elapsed_sec,
+                            "series_slug": series_slug,
+                            "chapters": chapters,
                         })
             except Exception:
                 pass

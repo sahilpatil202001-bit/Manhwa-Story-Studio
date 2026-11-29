@@ -600,6 +600,11 @@ def authenticate_youtube(
                 creds.refresh(Request())
                 refreshed = True
             except Exception as exc:
+                err_str = str(exc).lower()
+                if any(net_tok in err_str for net_tok in ("nameresolutionerror", "getaddrinfo failed", "max retries exceeded", "connectionerror", "timed out")):
+                    raise RuntimeError(
+                        f"Network error while refreshing YouTube OAuth token (did not delete {token_path}): {exc}"
+                    ) from exc
                 logger.warning(
                     f"YouTube OAuth token refresh failed ({exc}); removing stale token and re-authenticating..."
                 )

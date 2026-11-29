@@ -8,6 +8,8 @@
       "aliases": [],
       "gender": "male",
       "age_group": "young_adult",
+      "estimated_age": "",
+      "role": "supporting",
       "look_archetype": "supporting_male",
       "visual_description": "Dark hair tied in topknot, wearing red martial robes.",
       "face_image_path": "faces/loyal_guard_rival.jpg",
@@ -15,9 +17,9 @@
       "gemini_voice_id": "gemini:Algenib",
       "voice_rate": "-1%",
       "voice_pitch": "+0Hz",
+      "voice_locked": true,
       "confirmed": true,
-      "source": "gemini_vision",
-      "voice_locked": true
+      "source": "gemini_vision"
     },
     "elder_master": {
       "char_id": "elder_master",
@@ -25,6 +27,8 @@
       "aliases": [],
       "gender": "male",
       "age_group": "elder",
+      "estimated_age": "",
+      "role": "supporting",
       "look_archetype": "wise_elder",
       "visual_description": "Elderly man with a long beard and traditional robes.",
       "face_image_path": "faces/elder_master.jpg",
@@ -32,9 +36,9 @@
       "gemini_voice_id": "gemini:Fenrir",
       "voice_rate": "-2%",
       "voice_pitch": "+0Hz",
+      "voice_locked": true,
       "confirmed": true,
-      "source": "gemini_vision",
-      "voice_locked": true
+      "source": "gemini_vision"
     },
     "sect_leader_lord": {
       "char_id": "sect_leader_lord",
@@ -42,6 +46,8 @@
       "aliases": [],
       "gender": "male",
       "age_group": "elder",
+      "estimated_age": "",
+      "role": "supporting",
       "look_archetype": "wise_elder",
       "visual_description": "Elderly man with long gray hair and a beard",
       "face_image_path": "faces/sect_leader_lord.jpg",
@@ -49,9 +55,9 @@
       "gemini_voice_id": "gemini:Puck",
       "voice_rate": "+5%",
       "voice_pitch": "+0Hz",
+      "voice_locked": true,
       "confirmed": true,
-      "source": "gemini_vision",
-      "voice_locked": true
+      "source": "gemini_vision"
     },
     "protagonist": {
       "char_id": "protagonist",
@@ -59,6 +65,8 @@
       "aliases": [],
       "gender": "male",
       "age_group": "young_adult",
+      "estimated_age": "",
+      "role": "supporting",
       "look_archetype": "young_hero",
       "visual_description": "Close-up of intense eyes with dark hair and determination.",
       "face_image_path": "faces/protagonist.jpg",
@@ -66,9 +74,9 @@
       "gemini_voice_id": "gemini:Charon",
       "voice_rate": "+0%",
       "voice_pitch": "+0Hz",
+      "voice_locked": true,
       "confirmed": true,
-      "source": "gemini_vision",
-      "voice_locked": true
+      "source": "gemini_vision"
     },
     "villain_assassin": {
       "char_id": "villain_assassin",
@@ -76,6 +84,8 @@
       "aliases": [],
       "gender": "male",
       "age_group": "young_adult",
+      "estimated_age": "",
+      "role": "supporting",
       "look_archetype": "villain_dark",
       "visual_description": "Dark assassin in black ninja attire with conical hat",
       "face_image_path": "faces/villain_assassin.jpg",
@@ -83,9 +93,9 @@
       "gemini_voice_id": "gemini:Charon",
       "voice_rate": "-3%",
       "voice_pitch": "+0Hz",
+      "voice_locked": true,
       "confirmed": true,
-      "source": "gemini_vision",
-      "voice_locked": true
+      "source": "gemini_vision"
     },
     "girl": {
       "char_id": "girl",
@@ -93,6 +103,8 @@
       "aliases": [],
       "gender": "female",
       "age_group": "young_adult",
+      "estimated_age": "",
+      "role": "supporting",
       "look_archetype": "supporting_male",
       "visual_description": "Dark hair tied in a topknot, shocked expression.",
       "face_image_path": "faces/girl.jpg",
@@ -100,9 +112,9 @@
       "gemini_voice_id": "gemini:Aoede",
       "voice_rate": "+2%",
       "voice_pitch": "+0Hz",
+      "voice_locked": true,
       "confirmed": true,
-      "source": "gemini_vision",
-      "voice_locked": true
+      "source": "gemini_vision"
     },
     "boy": {
       "char_id": "boy",
@@ -110,6 +122,8 @@
       "aliases": [],
       "gender": "male",
       "age_group": "teen",
+      "estimated_age": "",
+      "role": "supporting",
       "look_archetype": "supporting_male",
       "visual_description": "Young male disciple with tied dark hair looking panicked",
       "face_image_path": "faces/boy.jpg",
@@ -117,9 +131,30 @@
       "gemini_voice_id": "gemini:Puck",
       "voice_rate": "+2%",
       "voice_pitch": "+0Hz",
+      "voice_locked": true,
       "confirmed": true,
-      "source": "gemini_vision",
-      "voice_locked": true
+      "source": "gemini_vision"
+    },
+    "the_system": {
+      "char_id": "the_system",
+      "canonical_name": "The System",
+      "aliases": [
+        "System / AI"
+      ],
+      "gender": "male",
+      "age_group": "adult",
+      "estimated_age": "0",
+      "role": "supporting",
+      "look_archetype": "system_ai",
+      "visual_description": "Holographic interface, glowing text, disembodied voice, helpful presence.",
+      "face_image_path": "faces/the_system.jpg",
+      "face_dhash": "aba600b65a5a34a0",
+      "gemini_voice_id": "gemini:Orus",
+      "voice_rate": "+2%",
+      "voice_pitch": "+0Hz",
+      "voice_locked": true,
+      "confirmed": true,
+      "source": "gemini_vision"
     }
   }
 }

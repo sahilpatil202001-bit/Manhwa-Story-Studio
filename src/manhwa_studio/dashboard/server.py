@@ -613,6 +613,8 @@ def make_handler_class(app_state: DashboardAppState):
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(file_size))
             self.send_header("Accept-Ranges", "bytes")
+            if file_path.suffix.lower() in (".html", ".js", ".css"):
+                self.send_header("Cache-Control", "no-cache")
             self.end_headers()
             with open(file_path, "rb") as f:
                 while chunk := f.read(65536):
@@ -625,12 +627,14 @@ def make_handler_class(app_state: DashboardAppState):
 
             try:
                 if path == "/api/state":
+                    q_snap = app_state.queue.get_queue_snapshot()
+                    series_data = app_state.scanner.scan_all_series(queue_snapshot=q_snap)
                     self._send_json({
                         "system": app_state.scanner.get_system_overview(),
-                        "series": app_state.scanner.scan_all_series(),
+                        "series": series_data,
                         "marathons": app_state.scanner.scan_marathons(),
                         "instagram_exports": app_state.scanner.scan_instagram_exports(),
-                        "queue": app_state.queue.get_queue_snapshot(),
+                        "queue": q_snap,
                     })
                     return
 
@@ -861,11 +865,13 @@ def make_handler_class(app_state: DashboardAppState):
 
                 if path == "/api/studio/gemini-pro-pack":
                     from PIL import Image, ImageDraw, ImageFont
-                    from manhwa_studio.story.character_registry import CharacterRegistry
+                    from manhwa_studio.ingestion.image_inspector import natural_sort_key
                     from manhwa_studio.ingestion.strip_slicer import slice_chapter_directory
+                    from manhwa_studio.story.character_registry import CharacterRegistry
 
                     slug = str(body.get("series_slug", "")).strip()
-                    series_name = str(body.get("series_name") or slug.replace("_", " ").title()).strip()
+                    raw_series_name = str(body.get("series_name") or slug.replace("_", " ").title()).strip()
+                    series_name = re.sub(r"\s*\(\d+\s*ch\)\s*$", "", raw_series_name, flags=re.IGNORECASE).strip()
                     ch = int(body.get("chapter", 1))
                     chap_dir = app_state.root_dir / "data" / "projects" / slug / f"chapter_{ch:03d}"
                     artwork_dir = chap_dir / "artwork"
@@ -876,8 +882,8 @@ def make_handler_class(app_state: DashboardAppState):
                         inbox_series_dir = app_state.root_dir / inbox_rel
                         ch_folder = None
                         if inbox_series_dir.exists():
-                            for cand in sorted(inbox_series_dir.iterdir()):
-                                if cand.is_dir():
+                            for cand in sorted(inbox_series_dir.iterdir(), key=natural_sort_key):
+                                if cand.is_dir() and not cand.name.startswith("."):
                                     m_ch = re.search(r"(\d+)", cand.name)
                                     if m_ch and int(m_ch.group(1)) == ch:
                                         ch_folder = cand
@@ -888,14 +894,20 @@ def make_handler_class(app_state: DashboardAppState):
                         slice_chapter_directory(ch_folder)
                         artwork_dir.mkdir(parents=True, exist_ok=True)
                         exts = {".jpg", ".jpeg", ".png", ".webp"}
-                        src_imgs = sorted([p for p in ch_folder.iterdir() if p.is_file() and p.suffix.lower() in exts])
+                        src_imgs = sorted(
+                            [p for p in ch_folder.iterdir() if p.is_file() and p.suffix.lower() in exts],
+                            key=natural_sort_key,
+                        )
                         import shutil as _shutil
                         for idx, sp in enumerate(src_imgs, start=1):
                             dst_name = f"panel_{idx:03d}{sp.suffix.lower()}"
                             _shutil.copy2(sp, artwork_dir / dst_name)
 
                     exts = {".jpg", ".jpeg", ".png", ".webp"}
-                    panels = sorted([p for p in artwork_dir.iterdir() if p.is_file() and p.suffix.lower() in exts])
+                    panels = sorted(
+                        [p for p in artwork_dir.iterdir() if p.is_file() and p.suffix.lower() in exts],
+                        key=natural_sort_key,
+                    )
                     if not panels:
                         self._send_json({"ok": False, "error": "No panel images found in chapter artwork folder."}, status=404)
                         return
@@ -963,12 +975,15 @@ def make_handler_class(app_state: DashboardAppState):
                     return
 
                 if path == "/api/studio/gemini-pro-import":
+                    from manhwa_studio.ingestion.image_inspector import natural_sort_key
                     from manhwa_studio.schemas import SceneItem, SceneManifest
+                    from manhwa_studio.story.character_registry import CharacterRegistry
                     from manhwa_studio.story.llm_title_generator import _extract_json_payload
                     from manhwa_studio.story.script_writer import save_scene_manifest
 
                     slug = str(body.get("series_slug", "")).strip()
-                    series_name = str(body.get("series_name") or slug.replace("_", " ").title()).strip()
+                    raw_series_name = str(body.get("series_name") or slug.replace("_", " ").title()).strip()
+                    series_name = re.sub(r"\s*\(\d+\s*ch\)\s*$", "", raw_series_name, flags=re.IGNORECASE).strip()
                     ch = int(body.get("chapter", 1))
                     raw_text = str(body.get("raw_json", "")).strip()
                     if not raw_text:
@@ -984,21 +999,41 @@ def make_handler_class(app_state: DashboardAppState):
                     chap_dir = app_state.root_dir / "data" / "projects" / slug / f"chapter_{ch:03d}"
                     artwork_dir = chap_dir / "artwork"
                     exts = {".jpg", ".jpeg", ".png", ".webp"}
-                    avail_panels = sorted([p.name for p in artwork_dir.iterdir() if p.is_file() and p.suffix.lower() in exts]) if artwork_dir.exists() else []
+                    avail_panels = (
+                        sorted([p.name for p in artwork_dir.iterdir() if p.is_file() and p.suffix.lower() in exts], key=natural_sort_key)
+                        if artwork_dir.exists()
+                        else []
+                    )
                     avail_set = set(avail_panels)
+                    panel_by_num: Dict[int, str] = {}
+                    for ap in avail_panels:
+                        m_num = re.search(r"(\d+)", ap)
+                        if m_num:
+                            panel_by_num[int(m_num.group(1))] = ap
 
+                    reg = CharacterRegistry(series_name)
                     scene_items: List[SceneItem] = []
                     for idx, sc in enumerate(scenes_raw, start=1):
                         if not isinstance(sc, dict):
                             continue
                         panel = str(sc.get("suggested_panel") or sc.get("image_file") or "").strip()
                         if panel not in avail_set and avail_panels:
-                            panel = avail_panels[min(idx - 1, len(avail_panels) - 1)]
+                            m_p = re.search(r"(\d+)", panel)
+                            if m_p and int(m_p.group(1)) in panel_by_num:
+                                panel = panel_by_num[int(m_p.group(1))]
+                            else:
+                                panel = avail_panels[min(idx - 1, len(avail_panels) - 1)]
                         hindi_txt = str(sc.get("hindi_text") or sc.get("narration_text") or sc.get("dialogue") or "").strip()
                         if not hindi_txt:
                             continue
                         spk = str(sc.get("speaker") or "Narrator").strip()
                         gender = str(sc.get("speaker_gender") or ("narrator" if spk.lower() == "narrator" else "male")).strip().lower()
+                        if spk.lower() != "narrator":
+                            p_file = (artwork_dir / panel) if panel else None
+                            prof = reg.resolve_character(spk, panel_path=p_file, dialogue_text=hindi_txt, allow_gemini=False)
+                            if prof:
+                                spk = prof.canonical_name
+                                gender = prof.gender
                         motion = str(sc.get("motion_preset") or ("pan_down" if idx % 2 == 0 else "pan_up")).strip()
                         if motion not in ("static", "slow_zoom_in", "slow_zoom_out", "pan_up", "pan_down", "pan_left", "pan_right"):
                             motion = "pan_down"
@@ -1030,6 +1065,7 @@ def make_handler_class(app_state: DashboardAppState):
                         title=title,
                         target_duration=round(sum(s.duration for s in scene_items), 1),
                         scenes=scene_items,
+                        approved_by_user=True,
                     )
                     scripts_dir = chap_dir / "scripts"
                     scripts_dir.mkdir(parents=True, exist_ok=True)

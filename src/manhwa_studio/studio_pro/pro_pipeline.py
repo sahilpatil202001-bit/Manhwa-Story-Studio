@@ -745,7 +745,11 @@ class ProPipeline:
             export_short: Auto-export a 45s 9:16 Vertical YouTube Short from the chapter climax (default: True).
             speed: Playback speed multiplier (e.g. 1.25 or 1.5).
         """
+        import time as _time
+
+        t_prod_start = _time.time()
         manifest = self.run_multi_voice(force_rebuild=force_rebuild_segments)
+        t_voice_done = _time.time()
         master_audio = self.run_audio_mastering(manifest)
         subs = self.run_kinetic_subtitles(manifest)
         base_vid = self.run_pro_render(
@@ -755,6 +759,7 @@ class ProPipeline:
             burn_subtitles=burn_subtitles,
             force_rebuild_segments=force_rebuild_segments,
         )
+        t_video_done = _time.time()
 
         # Save gapless 1.0x chapter_body.mp4 BEFORE bookends so MarathonEngine can stitch chapters with zero gap
         chapter_body_1x = self.pm.renders_dir / "chapter_body.mp4"
@@ -848,6 +853,32 @@ class ProPipeline:
                 logger.info("Auto-cleaned intermediate render segments (STUDIO_AUTO_CLEAN_SEGMENTS=1).")
             except Exception:
                 pass
+
+        total_elapsed_sec = round(_time.time() - t_prod_start, 1)
+        voice_elapsed_sec = round(t_voice_done - t_prod_start, 1)
+        video_elapsed_sec = round(_time.time() - t_voice_done, 1)
+        try:
+            import datetime as _dt
+
+            timing_file = self.pm.renders_dir / "render_timing.json"
+            timing_file.write_text(
+                json.dumps(
+                    {
+                        "total_elapsed_sec": total_elapsed_sec,
+                        "voice_elapsed_sec": voice_elapsed_sec,
+                        "video_elapsed_sec": video_elapsed_sec,
+                        "completed_at": _dt.datetime.now().isoformat(),
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            logger.info(
+                f"Pro production finished in {total_elapsed_sec:.1f}s "
+                f"(Voice: {voice_elapsed_sec:.1f}s, Video+Packaging: {video_elapsed_sec:.1f}s)"
+            )
+        except Exception:
+            pass
 
         res_dict: Dict[str, Path] = {
             "video": final_vid,

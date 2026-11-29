@@ -172,8 +172,16 @@ class WorkspaceScanner:
 
         return result
 
-    def _inspect_chapter_project(self, series_slug: str, ch_dir: Path) -> Dict[str, Any]:
+    def _inspect_chapter_project(
+        self,
+        series_slug: str,
+        ch_dir: Path,
+        active_job_info: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         """Inspect a single data/projects/{series_slug}/chapter_XXX directory."""
+        import time as _time
+
+        now_ts = _time.time()
         ch_num = parse_chapter_number(ch_dir.name)
         artwork_dir = ch_dir / "artwork"
         scripts_dir = ch_dir / "scripts"
@@ -182,14 +190,14 @@ class WorkspaceScanner:
         exports_dir = ch_dir / "exports"
         reports_dir = ch_dir / "reports"
 
-        # Count artwork
+        # Count artwork fast via os.scandir (Win32 DirEntry caches stat in directory listing)
         artwork_count = 0
         if artwork_dir.exists():
             try:
-                artwork_count = sum(
-                    1 for f in artwork_dir.iterdir()
-                    if f.is_file() and f.suffix.lower() in SUPPORTED_EXTENSIONS
-                )
+                with os.scandir(artwork_dir) as it:
+                    for entry in it:
+                        if entry.is_file() and os.path.splitext(entry.name)[1].lower() in SUPPORTED_EXTENSIONS:
+                            artwork_count += 1
             except Exception:
                 pass
 
@@ -233,38 +241,77 @@ class WorkspaceScanner:
             except Exception:
                 pass
 
-        # Check audio
-        master_audio = audio_dir / "master_soundtrack.mp3"
-        has_master_audio = master_audio.exists() and master_audio.stat().st_size > 1000
+        # Check audio & individual scene mp3 timestamps via os.scandir (zero extra stat syscalls on Windows)
+        has_master_audio = False
+        voiced_count = 0
+        audio_min_mtime = 0.0
+        audio_max_mtime = 0.0
+        if audio_dir.exists():
+            try:
+                a_mtimes = []
+                with os.scandir(audio_dir) as it:
+                    for entry in it:
+                        if not entry.is_file():
+                            continue
+                        st = entry.stat()
+                        if entry.name == "master_soundtrack.mp3" and st.st_size > 1000:
+                            has_master_audio = True
+                        elif entry.name.startswith("scene_") and entry.name.endswith(".mp3") and st.st_size > 500:
+                            a_mtimes.append(st.st_mtime)
+                voiced_count = len(a_mtimes)
+                if a_mtimes:
+                    audio_min_mtime = min(a_mtimes)
+                    audio_max_mtime = max(a_mtimes)
+            except Exception:
+                pass
 
-        # Check rendered videos (1x and speed variants)
+        # Check rendered videos (1x and speed variants) & segment timestamps via os.scandir
         rendered_variants: List[Dict[str, Any]] = []
         temp_segments_mb = 0.0
+        segment_count = 0
+        seg_min_mtime = 0.0
+        seg_max_mtime = 0.0
+        final_max_mtime = 0.0
         if renders_dir.exists():
             try:
-                for mp4 in sorted(renders_dir.glob("final_video*.mp4")):
-                    if mp4.stat().st_size < 50000:
-                        continue
+                final_entries = []
+                with os.scandir(renders_dir) as it:
+                    for entry in it:
+                        if not entry.is_file():
+                            continue
+                        st = entry.stat()
+                        if entry.name in ("raw_stitched.mp4", "merged_video.mp4"):
+                            temp_segments_mb += st.st_size / (1024 * 1024)
+                        elif entry.name.startswith("final_video") and entry.name.endswith(".mp4") and st.st_size >= 50000:
+                            final_entries.append((entry.name, Path(entry.path), st))
+                for fname, mp4, st in sorted(final_entries, key=lambda x: x[0]):
                     stem = mp4.stem
                     speed_tag = "1.0x"
                     m_sp = re.search(r"_(\d+(?:\.\d+)?)x$", stem)
                     if m_sp:
                         speed_tag = f"{m_sp.group(1)}x"
+                    final_max_mtime = max(final_max_mtime, st.st_mtime)
                     rendered_variants.append({
                         "speed": speed_tag,
-                        "filename": mp4.name,
+                        "filename": fname,
                         "path": str(mp4.relative_to(self.root_dir)),
-                        "size_mb": round(mp4.stat().st_size / (1024 * 1024), 2),
-                        "mtime": datetime.fromtimestamp(mp4.stat().st_mtime).isoformat(),
+                        "size_mb": round(st.st_size / (1024 * 1024), 2),
+                        "mtime": datetime.fromtimestamp(st.st_mtime).isoformat(),
                     })
-                # Calculate intermediate temp segments size
                 seg_dir = renders_dir / "segments"
                 if seg_dir.exists():
-                    temp_segments_mb += sum(f.stat().st_size for f in seg_dir.glob("*.mp4") if f.is_file()) / (1024 * 1024)
-                for raw_tmp in ("raw_stitched.mp4", "merged_video.mp4"):
-                    rt_path = renders_dir / raw_tmp
-                    if rt_path.exists():
-                        temp_segments_mb += rt_path.stat().st_size / (1024 * 1024)
+                    s_mtimes = []
+                    with os.scandir(seg_dir) as it:
+                        for entry in it:
+                            if entry.is_file() and entry.name.endswith(".mp4"):
+                                fst = entry.stat()
+                                temp_segments_mb += fst.st_size / (1024 * 1024)
+                                if entry.name.startswith("seg_") and fst.st_size > 10000:
+                                    s_mtimes.append(fst.st_mtime)
+                    segment_count = len(s_mtimes)
+                    if s_mtimes:
+                        seg_min_mtime = min(s_mtimes)
+                        seg_max_mtime = max(s_mtimes)
             except Exception:
                 pass
 
@@ -273,18 +320,130 @@ class WorkspaceScanner:
         if exports_dir.exists():
             try:
                 for mp4 in exports_dir.glob("*_pro.mp4"):
-                    if mp4.stat().st_size > 50000:
+                    st = mp4.stat()
+                    if st.st_size > 50000:
+                        final_max_mtime = max(final_max_mtime, st.st_mtime)
                         export_video_path = str(mp4.relative_to(self.root_dir))
                         if not any(v["speed"] == "1.0x" for v in rendered_variants):
                             rendered_variants.append({
                                 "speed": "1.0x",
                                 "filename": mp4.name,
                                 "path": export_video_path,
-                                "size_mb": round(mp4.stat().st_size / (1024 * 1024), 2),
-                                "mtime": datetime.fromtimestamp(mp4.stat().st_mtime).isoformat(),
+                                "size_mb": round(st.st_size / (1024 * 1024), 2),
+                                "mtime": datetime.fromtimestamp(st.st_mtime).isoformat(),
                             })
             except Exception:
                 pass
+
+        # Read or infer historical render timing
+        last_render_duration_sec: Optional[int] = None
+        voice_duration_sec: Optional[int] = None
+        video_duration_sec: Optional[int] = None
+        timing_file = renders_dir / "render_timing.json"
+        if timing_file.exists():
+            try:
+                t_data = json.loads(timing_file.read_text(encoding="utf-8"))
+                last_render_duration_sec = int(round(float(t_data.get("total_elapsed_sec", 0)))) or None
+                voice_duration_sec = int(round(float(t_data.get("voice_elapsed_sec", 0)))) or None
+                video_duration_sec = int(round(float(t_data.get("video_elapsed_sec", 0)))) or None
+            except Exception:
+                pass
+        if not last_render_duration_sec and final_max_mtime > 0:
+            if audio_min_mtime > 0 and 20 <= (final_max_mtime - audio_min_mtime) <= 10800:
+                last_render_duration_sec = int(round(final_max_mtime - audio_min_mtime))
+                if audio_max_mtime >= audio_min_mtime:
+                    voice_duration_sec = int(round(audio_max_mtime - audio_min_mtime))
+                    video_duration_sec = max(1, int(round(final_max_mtime - audio_max_mtime)))
+            elif seg_min_mtime > 0 and 15 <= (final_max_mtime - seg_min_mtime) <= 7200:
+                last_render_duration_sec = int(round(final_max_mtime - seg_min_mtime))
+                video_duration_sec = last_render_duration_sec
+            elif audio_max_mtime > 0 and 20 <= (final_max_mtime - audio_max_mtime) <= 5400:
+                last_render_duration_sec = int(round(final_max_mtime - audio_max_mtime))
+                video_duration_sec = last_render_duration_sec
+
+        # Compute live dynamic render progress & remaining ETA
+        latest_work_mtime = max(audio_max_mtime, seg_max_mtime)
+        disk_recently_active = (
+            latest_work_mtime > 0
+            and (now_ts - latest_work_mtime) < 120
+            and (not rendered_variants or latest_work_mtime > (final_max_mtime + 2.0))
+        )
+        is_actively_rendering = bool(active_job_info or active_stage or disk_recently_active)
+        render_progress: Optional[Dict[str, Any]] = None
+
+        if is_actively_rendering:
+            total_sc = max(1, scene_count or artwork_count or 100)
+            # Measure actual per-scene voice & video speeds dynamically from current session timestamps
+            if voiced_count >= 3 and 1.0 < (audio_max_mtime - audio_min_mtime) < 5400 and (now_ts - audio_max_mtime) < 600:
+                sec_per_voice = max(1.0, min(8.0, (audio_max_mtime - audio_min_mtime) / max(1, voiced_count - 1)))
+            else:
+                sec_per_voice = 2.1
+
+            if segment_count >= 3 and 1.0 < (seg_max_mtime - seg_min_mtime) < 5400 and (now_ts - seg_max_mtime) < 600:
+                sec_per_seg = max(0.6, min(8.0, (seg_max_mtime - seg_min_mtime) / max(1, segment_count - 1)))
+            else:
+                sec_per_seg = 1.75
+
+            packaging_sec = 60.0
+            # Determine active phase, percentage, and dynamic remaining seconds
+            if (now_ts - audio_max_mtime) > 900 and (now_ts - seg_max_mtime) > 900 and active_job_info:
+                # Fresh job just launched; old cached files haven't been purged/updated yet
+                phase = "initializing"
+                stage_label = f"⏳ Initializing GPU & Model (0/{total_sc})"
+                percent = 3
+                remaining_sec = int(45 + total_sc * sec_per_voice + total_sc * sec_per_seg + packaging_sec)
+            elif voiced_count == 0 and segment_count == 0:
+                phase = "initializing"
+                stage_label = f"⏳ Loading F5-Hindi GPU Model (0/{total_sc})"
+                percent = 4
+                remaining_sec = int(40 + total_sc * sec_per_voice + total_sc * sec_per_seg + packaging_sec)
+            elif (segment_count == 0 and voiced_count < total_sc) or (
+                audio_max_mtime > seg_max_mtime and voiced_count < total_sc
+            ):
+                phase = "voice"
+                stage_label = f"🎙️ Voice Dubbing ({voiced_count}/{total_sc})"
+                percent = max(5, min(48, int(round((voiced_count / total_sc) * 48))))
+                remaining_sec = int((total_sc - voiced_count) * sec_per_voice + total_sc * sec_per_seg + packaging_sec)
+            elif segment_count < total_sc:
+                phase = "video"
+                stage_label = f"🎬 Video Rendering ({segment_count}/{total_sc})"
+                percent = max(50, min(91, 48 + int(round((segment_count / total_sc) * 43))))
+                remaining_sec = int((total_sc - segment_count) * sec_per_seg + packaging_sec)
+            else:
+                phase = "packaging"
+                stage_label = f"⚡ 1.25x Speed & Final Export ({total_sc}/{total_sc})"
+                percent = 95
+                post_elapsed = max(0.0, now_ts - max(seg_max_mtime, audio_max_mtime))
+                remaining_sec = max(8, int(packaging_sec - post_elapsed))
+
+            # Determine elapsed time
+            elapsed_sec = 0
+            if active_job_info and active_job_info.get("elapsed_sec") is not None:
+                elapsed_sec = int(active_job_info["elapsed_sec"])
+            else:
+                session_start = 0.0
+                if audio_min_mtime > 0 and (now_ts - audio_min_mtime) < 7200:
+                    session_start = audio_min_mtime
+                elif seg_min_mtime > 0 and (now_ts - seg_min_mtime) < 7200:
+                    session_start = seg_min_mtime
+                if session_start > 0:
+                    elapsed_sec = max(1, int(now_ts - session_start))
+
+            render_progress = {
+                "is_active": True,
+                "phase": phase,
+                "stage_label": stage_label,
+                "percent": percent,
+                "voiced_count": voiced_count,
+                "segment_count": segment_count,
+                "scene_count": total_sc,
+                "elapsed_sec": elapsed_sec,
+                "remaining_sec": max(5, remaining_sec),
+                "estimated_total_sec": elapsed_sec + max(5, remaining_sec),
+                "sec_per_voice": round(sec_per_voice, 2),
+                "sec_per_seg": round(sec_per_seg, 2),
+            }
+            active_stage = phase
 
         # Check thumbnail & YouTube kit
         thumb_candidates = [
@@ -330,6 +489,8 @@ class WorkspaceScanner:
             "artwork_count": artwork_count,
             "has_script": has_script,
             "scene_count": scene_count,
+            "voiced_count": voiced_count,
+            "segment_count": segment_count,
             "approved": approved,
             "estimated_duration_sec": round(estimated_duration, 1),
             "has_master_audio": has_master_audio,
@@ -341,15 +502,33 @@ class WorkspaceScanner:
             "overall_status": overall_status,
             "stage_statuses": stage_statuses,
             "updated_at": updated_at,
+            "render_progress": render_progress,
+            "last_render_duration_sec": last_render_duration_sec,
+            "voice_duration_sec": voice_duration_sec,
+            "video_duration_sec": video_duration_sec,
         }
 
-    def scan_all_series(self) -> List[Dict[str, Any]]:
+    def scan_all_series(self, queue_snapshot: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
         """
         Aggregate all series across assets/inbox/, data/projects/, and configs/series_profiles/.
-        Returns unified per-series data with chapter matrices.
+        Returns unified per-series data with chapter matrices and live render progress.
         """
         inbox_map = self.scan_inbox_summary()
         series_dict: Dict[str, Dict[str, Any]] = {}
+
+        active_by_chapter: Dict[tuple, Dict[str, Any]] = {}
+        if queue_snapshot:
+            for ext_p in queue_snapshot.get("external_processes", []):
+                s_slug = ext_p.get("series_slug")
+                for ch_n in ext_p.get("chapters", []) or []:
+                    if s_slug and ch_n:
+                        active_by_chapter[(s_slug, int(ch_n))] = ext_p
+            for q_job in queue_snapshot.get("jobs", []):
+                if q_job.get("status") == "running":
+                    s_slug = q_job.get("series_slug")
+                    for ch_n in q_job.get("chapters", []) or []:
+                        if s_slug and ch_n:
+                            active_by_chapter[(s_slug, int(ch_n))] = q_job
 
         # 1. Discover project series folders
         if self.projects_dir.exists():
@@ -363,7 +542,12 @@ class WorkspaceScanner:
                 for ch_dir in sorted(s_dir.iterdir()):
                     if not ch_dir.is_dir() or not ch_dir.name.startswith("chapter_"):
                         continue
-                    ch_info = self._inspect_chapter_project(slug, ch_dir)
+                    ch_num_hint = parse_chapter_number(ch_dir.name)
+                    active_info = active_by_chapter.get((slug, ch_num_hint))
+                    ch_info = self._inspect_chapter_project(slug, ch_dir, active_job_info=active_info)
+                    if active_info is not None and ch_info.get("render_progress"):
+                        active_info["render_progress"] = ch_info["render_progress"]
+                        active_info["chapter_title"] = f"{ch_info.get('series_name', slug)} Ch.{ch_info['chapter']}"
                     chapters_map[ch_info["chapter"]] = ch_info
                     if ch_info.get("series_name"):
                         series_display_name = ch_info["series_name"]

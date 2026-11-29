@@ -670,21 +670,21 @@ class VoiceDirector:
 
         if g == "female" or v in ("kore", "aoede", "leda", "zephyr", "callirrhoe", "autonoe"):
             if age in ("child", "teen") or v in ("leda", "zephyr"):
-                spd = 1.03 if age in ("child", "teen") else 1.01
+                spd = 0.98 if age in ("child", "teen") else 0.96
                 for yf_p, yf_txt in (
                     (Path("exports/voice_refs/story_leda.wav"), story_leda_text),
                     (Path("exports/voice_refs/ref_female_young.wav"), young_female_ref_text),
                 ):
                     if yf_p.exists():
                         return yf_p, yf_txt, spd
-            spd = 0.98 if age == "elder" else 1.00
+            spd = 0.95 if age == "elder" else 0.97
             candidates = [
                 (Path("exports/voice_refs/story_kore.wav"), story_kore_text, spd),
                 (Path("exports/demo_gemini_kore.wav"), default_ref_text, spd),
                 (Path("exports/voice_refs/ref_female_young.wav"), young_female_ref_text, spd),
             ]
         elif v == "algenib":
-            spd = 0.98 if age == "elder" else 1.00
+            spd = 0.95 if age == "elder" else 0.97
             candidates = [
                 (Path("exports/voice_refs/story_algenib.wav"), story_algenib_text, spd),
                 (Path("exports/demo_gemini_algenib.wav"), default_ref_text, spd),
@@ -692,7 +692,7 @@ class VoiceDirector:
                 (Path("exports/demo_gemini_puck.wav"), default_ref_text, spd),
             ]
         elif age in ("elder",) or v == "fenrir":
-            spd = 0.96 if age == "elder" else 0.99
+            spd = 0.94 if age == "elder" else 0.96
             candidates = [
                 (Path("exports/voice_refs/story_fenrir.wav"), story_fenrir_text, spd),
                 (Path("exports/demo_gemini_fenrir.wav"), default_ref_text, spd),
@@ -701,12 +701,12 @@ class VoiceDirector:
             ]
         elif v in ("charon", "orus") or age == "adult":
             candidates = [
-                (Path("exports/voice_refs/story_charon.wav"), story_charon_text, 1.00),
-                (Path("exports/demo_gemini_charon.wav"), default_ref_text, 1.00),
-                (Path("exports/demo_gemini_puck.wav"), default_ref_text, 1.00),
+                (Path("exports/voice_refs/story_charon.wav"), story_charon_text, 0.96),
+                (Path("exports/demo_gemini_charon.wav"), default_ref_text, 0.96),
+                (Path("exports/demo_gemini_puck.wav"), default_ref_text, 0.96),
             ]
         else:
-            spd = 1.03 if age in ("child", "teen") else 1.01
+            spd = 0.98 if age in ("child", "teen") else 0.96
             candidates = [
                 (Path("exports/voice_refs/story_puck.wav"), story_puck_text, spd),
                 (Path("exports/demo_gemini_puck.wav"), default_ref_text, spd),
@@ -735,6 +735,9 @@ class VoiceDirector:
         devanagari_text = self.ensure_pure_devanagari_for_indian_accent(
             self.humanize_text_for_natural_speech(text)
         )
+        # Keep F5-TTS near its native 0.95-0.98 flow speed so diffusion never inserts robotic word-by-word gaps;
+        # smooth pacing for 1.25x video playback is handled via pitch-preserving FFmpeg atempo in _enhance_vocal_audio.
+        eff_speed = max(0.92, round(age_speed * 0.96, 3)) if len(devanagari_text.split()) <= 3 else age_speed
         temp_wav = output_file.with_suffix(".f5_temp.wav")
         output_file.parent.mkdir(parents=True, exist_ok=True)
         model.infer(
@@ -742,13 +745,13 @@ class VoiceDirector:
             ref_text=ref_text,
             gen_text=devanagari_text,
             file_wave=str(temp_wav),
-            speed=age_speed,
+            speed=eff_speed,
             nfe_step=32,
-            cfg_strength=2.2,
-            remove_silence=True,
-            cross_fade_duration=0.12,
+            cfg_strength=2.0,
+            remove_silence=False,
+            cross_fade_duration=0.15,
         )
-        self._enhance_vocal_audio(temp_wav, output_file, rate=rate or "+2%")
+        self._enhance_vocal_audio(temp_wav, output_file, rate="-8%")
         if temp_wav.exists():
             try:
                 temp_wav.unlink()
@@ -758,7 +761,8 @@ class VoiceDirector:
     def _enhance_vocal_audio(self, raw_audio: Path, target_audio: Path, rate: str = "+0%") -> None:
         """
         Apply Modern Storytelling Broadcast Mastering Chain via FFmpeg:
-        - Strips sluggish dead silence at start/end/mid-sentence so speech never feels lagging
+        - Smoothly tightens awkward >0.20s diffusion pauses down to a natural 0.09s breath (via stop_silence=0.09)
+          so speech never halts word-by-word ('atak-atak ke') and never clips words
         - Warm 165Hz chest body, clean 290Hz de-mud, crisp 3.4kHz & 7.5kHz studio presence
         - Gentle vocal compression for intimate, upfront Gemini-like storytelling clarity
         """
@@ -771,8 +775,8 @@ class VoiceDirector:
                 atempo_filter = f"atempo={factor:.2f},"
 
         filter_str = (
-            "silenceremove=start_periods=1:start_silence=0.03:start_threshold=-42dB:"
-            "stop_periods=-1:stop_duration=0.20:stop_threshold=-42dB,"
+            "silenceremove=start_periods=1:start_silence=0.04:start_threshold=-44dB:"
+            "stop_periods=-1:stop_duration=0.20:stop_silence=0.09:stop_threshold=-38dB,"
             f"{atempo_filter}"
             "highpass=f=75,"
             "equalizer=f=165:t=q:w=1.2:g=1.4,"
@@ -781,7 +785,7 @@ class VoiceDirector:
             "equalizer=f=7500:t=q:w=1.4:g=1.2,"
             "acompressor=threshold=-18dB:ratio=2.4:attack=8:release=110:makeup=1.5,"
             "afade=t=in:st=0:d=0.015,"
-            "apad=pad_dur=0.06,"
+            "apad=pad_dur=0.22,"
             "loudnorm=I=-15:TP=-1.2:LRA=10"
         )
         cmd = [
@@ -1818,7 +1822,7 @@ class VoiceDirector:
         use_f5_hindi = (tts_pref in ("f5_hindi", "f5", "indicf5")) or (
             tts_pref == "auto" and self._is_f5_hindi_available()
         )
-        engine_tag = "v14_f5_hindi_local" if use_f5_hindi else "v13_multi_character_gemini"
+        engine_tag = "v16_f5_hindi_smooth_flow" if use_f5_hindi else "v13_multi_character_gemini"
         engine_marker = output_dir / f".voice_engine_{engine_tag}"
         if force_rebuild or not engine_marker.exists():
             seg_dir = output_dir.parent / "renders" / "segments"

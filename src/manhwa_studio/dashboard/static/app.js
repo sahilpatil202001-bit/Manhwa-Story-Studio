@@ -8,6 +8,57 @@ let appState = {
 };
 
 let activeJobLogId = null;
+let lastStatePollMs = Date.now();
+
+function formatDurationSec(sec) {
+  if (sec === null || sec === undefined || isNaN(sec) || sec < 0) return "—";
+  const s = Math.max(0, Math.round(sec));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (hrs > 0) return `${hrs}h ${mins}m ${rem}s`;
+  if (mins > 0) return `${mins}m ${rem}s`;
+  return `${rem}s`;
+}
+
+function renderLiveProgressWidgetHtml(prog, compact = false) {
+  if (!prog || !prog.is_active) return "";
+  const pct = Math.max(2, Math.min(99, prog.percent || 5));
+  const elapsed = prog.elapsed_sec ?? 0;
+  const remaining = prog.remaining_sec ?? 0;
+  const widthStyle = compact ? "min-width:190px; max-width:260px;" : "min-width:260px; flex:1;";
+  return `
+    <div style="${widthStyle} background:rgba(15,23,42,0.75); border:1px solid rgba(56,189,248,0.35); border-radius:6px; padding:6px 9px; margin-top:${compact ? "5px" : "0"};">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:11.5px; font-weight:600; color:#38bdf8; margin-bottom:4px;">
+        <span>${escapeHtml(prog.stage_label || "Rendering...")}</span>
+        <span>${pct}%</span>
+      </div>
+      <div style="width:100%; height:6px; background:rgba(255,255,255,0.08); border-radius:4px; overflow:hidden; margin-bottom:5px;">
+        <div style="width:${pct}%; height:100%; background:linear-gradient(90deg, #38bdf8, #10b981); border-radius:4px; transition:width 0.5s ease;"></div>
+      </div>
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:11px; color:#cbd5e1;">
+        <span>&#9201; Elapsed: <strong class="live-elapsed" data-base-sec="${elapsed}" style="color:#f8fafc;">${formatDurationSec(elapsed)}</strong></span>
+        <span>&#9203; Remaining: <strong class="live-eta" data-base-sec="${remaining}" style="color:#fde68a;">~${formatDurationSec(remaining)}</strong></span>
+      </div>
+    </div>
+  `;
+}
+
+function tickLiveTimers() {
+  const deltaSec = Math.max(0, Math.floor((Date.now() - lastStatePollMs) / 1000));
+  document.querySelectorAll(".live-elapsed").forEach((el) => {
+    const base = parseInt(el.getAttribute("data-base-sec") || "0", 10);
+    if (!isNaN(base)) {
+      el.textContent = formatDurationSec(base + deltaSec);
+    }
+  });
+  document.querySelectorAll(".live-eta").forEach((el) => {
+    const base = parseInt(el.getAttribute("data-base-sec") || "0", 10);
+    if (!isNaN(base)) {
+      el.textContent = "~" + formatDurationSec(Math.max(3, base - deltaSec));
+    }
+  });
+}
 
 function showToast(msg) {
   const container = document.getElementById("toast-container");
@@ -48,6 +99,7 @@ async function refreshAll(manual = false) {
   try {
     const data = await apiGet("/api/state");
     appState = data;
+    lastStatePollMs = Date.now();
     renderHeaderAndBanners();
     populateSeriesSelects();
     renderMatrixTable();
@@ -101,16 +153,25 @@ function renderHeaderAndBanners() {
 
   if (ext.length > 0) {
     dotExt.className = "dot amber";
-    txtExt.textContent = `${ext.length} Active Terminal Job${ext.length > 1 ? "s" : ""}`;
+    const firstProg = ext.find((p) => p.render_progress)?.render_progress;
+    txtExt.textContent = firstProg
+      ? `Terminal: ${firstProg.stage_label} • ~${formatDurationSec(firstProg.remaining_sec)} left`
+      : `${ext.length} Active Terminal Job${ext.length > 1 ? "s" : ""}`;
     banner.classList.add("active");
     extList.innerHTML = ext
-      .map(
-        (p) =>
-          `<div class="ext-item">
+      .map((p) => {
+        const progHtml = p.render_progress
+          ? renderLiveProgressWidgetHtml(p.render_progress, false)
+          : p.elapsed_sec !== undefined
+          ? `<span class="badge" style="background:rgba(56,189,248,0.15);color:#38bdf8;">&#9201; Elapsed: <strong class="live-elapsed" data-base-sec="${p.elapsed_sec}">${formatDurationSec(p.elapsed_sec)}</strong></span>`
+          : "";
+        return `<div class="ext-item" style="display:flex; flex-wrap:wrap; align-items:center; gap:10px;">
             <span class="badge badge-running">PID ${p.pid} &bull; ${p.lane.toUpperCase()} LANE</span>
-            <span>${escapeHtml(p.args_summary)}</span>
-          </div>`
-      )
+            ${p.chapter_title ? `<strong style="color:#fde68a; font-size:12.5px;">${escapeHtml(p.chapter_title)}</strong>` : ""}
+            <span style="font-family:monospace; font-size:11.5px; color:#94a3b8;">${escapeHtml(p.args_summary)}</span>
+            ${progHtml}
+          </div>`;
+      })
       .join("");
   } else {
     dotExt.className = "dot green";
@@ -291,7 +352,7 @@ function renderMatrixTable() {
 
   tbody.innerHTML = chapters
     .map((c) => {
-      // Status badge
+      // Status badge + live progress / historical render duration
       let statusBadge = "";
       if (c.overall_status.startsWith("running:")) {
         statusBadge = `<span class="badge badge-running">&#9889; ${escapeHtml(c.overall_status.toUpperCase())}</span>`;
@@ -307,6 +368,18 @@ function renderMatrixTable() {
 
       if (c.in_inbox && c.overall_status !== "inbox_only") {
         statusBadge += ` <span class="badge badge-inbox" title="Raw files still in assets/inbox">Inbox</span>`;
+      }
+
+      if (c.render_progress && c.render_progress.is_active) {
+        statusBadge += renderLiveProgressWidgetHtml(c.render_progress, true);
+      } else if (c.overall_status === "rendered" && c.last_render_duration_sec) {
+        const tip =
+          c.voice_duration_sec && c.video_duration_sec
+            ? `Voice: ${formatDurationSec(c.voice_duration_sec)} • Video: ${formatDurationSec(c.video_duration_sec)}`
+            : "Total wall-clock time taken to render this chapter";
+        statusBadge += `<div style="font-size:11px; color:#94a3b8; margin-top:4px;" title="${escapeHtml(tip)}">&#9201; Took <strong style="color:#e2e8f0;">${formatDurationSec(
+          c.last_render_duration_sec
+        )}</strong></div>`;
       }
 
       // Speeds
@@ -913,11 +986,14 @@ function populateStudioChapters() {
     chSel.innerHTML = "";
     return;
   }
-  const projectChs = (sObj.chapters || []).filter((c) => c.project_path);
-  chSel.innerHTML = projectChs
-    .map((c) => `<option value="${c.chapter}">Ch.${c.chapter} — ${escapeHtml(c.title)}</option>`)
+  const allChs = sObj.chapters || [];
+  chSel.innerHTML = allChs
+    .map((c) => {
+      const inboxTag = !c.project_path ? " [In Inbox]" : "";
+      return `<option value="${c.chapter}">Ch.${c.chapter} — ${escapeHtml(c.title)}${inboxTag}</option>`;
+    })
     .join("");
-  if (projectChs.length > 0) {
+  if (allChs.length > 0) {
     loadStudioChapter();
   }
 }
@@ -1074,10 +1150,17 @@ async function openGeminiProImporterForChapter(seriesSlug, seriesName, chapter) 
   await prepareGeminiProPack();
 }
 
+function _resolveCleanStudioSeriesName(slug, seriesSel) {
+  const sObj = (appState.series || []).find((s) => s.series_slug === slug);
+  if (sObj && sObj.series_name) return sObj.series_name;
+  const raw = seriesSel?.options[seriesSel.selectedIndex]?.text || slug || "";
+  return raw.replace(/\s*\(\d+\s*ch\)\s*$/i, "").trim();
+}
+
 async function prepareGeminiProPack() {
   const seriesSel = document.getElementById("studio-series-select");
   const slug = seriesSel?.value;
-  const seriesName = seriesSel?.options[seriesSel.selectedIndex]?.text || slug;
+  const seriesName = _resolveCleanStudioSeriesName(slug, seriesSel);
   const ch = parseInt(document.getElementById("studio-chapter-select")?.value, 10);
   if (!slug || isNaN(ch)) {
     showToast("Select a series and chapter first!");
@@ -1115,7 +1198,7 @@ function openGeminiProSheetsFolder() {
 async function importGeminiProScript() {
   const seriesSel = document.getElementById("studio-series-select");
   const slug = seriesSel?.value;
-  const seriesName = seriesSel?.options[seriesSel.selectedIndex]?.text || slug;
+  const seriesName = _resolveCleanStudioSeriesName(slug, seriesSel);
   const ch = parseInt(document.getElementById("studio-chapter-select")?.value, 10);
   const rawJson = (document.getElementById("gpro-json-input")?.value || "").trim();
   if (!slug || isNaN(ch) || !rawJson) {
@@ -2360,6 +2443,16 @@ function renderQueueTab() {
 
       const isSelected = j.job_id === activeJobLogId;
       const borderStyle = isSelected ? "border-color: var(--accent-cyan);" : "";
+      const liveProgHtml =
+        j.status === "running" && j.render_progress
+          ? `<div style="margin-top:8px;">${renderLiveProgressWidgetHtml(j.render_progress, false)}</div>`
+          : "";
+      const elapsedBadge =
+        j.elapsed_sec !== null && j.elapsed_sec !== undefined
+          ? j.status === "running"
+            ? ` &bull; &#9201; Elapsed: <strong class="live-elapsed" data-base-sec="${j.elapsed_sec}" style="color:#38bdf8;">${formatDurationSec(j.elapsed_sec)}</strong>`
+            : ` &bull; &#9201; Took <strong style="color:#4ade80;">${formatDurationSec(j.elapsed_sec)}</strong>`
+          : "";
 
       return `
         <div class="stat-box" style="margin-bottom:10px; cursor:pointer; ${borderStyle}" onclick="selectJobLogs('${escapeJs(
@@ -2372,8 +2465,9 @@ function renderQueueTab() {
           <div style="font-size:11.5px; color:var(--text-secondary); font-family:monospace; margin-top:4px; word-break:break-all;">
             ${escapeHtml(j.display_command)}
           </div>
+          ${liveProgHtml}
           <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px; font-size:11.5px; color:var(--text-muted);">
-            <span>Lane: ${escapeHtml(j.lane.toUpperCase())} ${j.pid ? `&bull; PID ${j.pid}` : ""}</span>
+            <span>Lane: ${escapeHtml(j.lane.toUpperCase())} ${j.pid ? `&bull; PID ${j.pid}` : ""}${elapsedBadge}</span>
             ${
               j.status === "queued" || j.status === "running"
                 ? `<button class="btn btn-sm" onclick="event.stopPropagation(); cancelJob('${escapeJs(
@@ -2881,5 +2975,6 @@ window.addEventListener("DOMContentLoaded", () => {
   loadYouTubeAuthStatus();
   loadInstagramAuthStatus();
   setInterval(() => refreshAll(false), 4000);
+  setInterval(tickLiveTimers, 1000);
 });
 
