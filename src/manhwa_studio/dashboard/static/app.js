@@ -95,24 +95,52 @@ async function apiPost(url, payload) {
   return await res.json();
 }
 
+let _refreshInFlight = false;
+let _lastStateSig = "";
+
 async function refreshAll(manual = false) {
+  if (_refreshInFlight) return;
+  if (!manual && document.hidden) return;
+  _refreshInFlight = true;
   try {
     const data = await apiGet("/api/state");
+    const sig = JSON.stringify({ ...data, system: { ...(data.system || {}), timestamp: 0 } });
+    const changed = manual || sig !== _lastStateSig;
+    _lastStateSig = sig;
     appState = data;
     lastStatePollMs = Date.now();
-    renderHeaderAndBanners();
-    populateSeriesSelects();
-    renderMatrixTable();
-    renderMarathonsTab();
-    renderInstagramExports();
-    renderQueueTab();
-    updateMarathonReadiness();
+    if (changed) {
+      renderHeaderAndBanners();
+      populateSeriesSelects();
+      renderMatrixTable();
+      renderMarathonsTab();
+      renderInstagramExports();
+      renderQueueTab();
+      updateMarathonReadiness();
+    }
     if (activeJobLogId) {
       await pollActiveJobLogs(activeJobLogId);
     }
     if (manual) showToast("Workspace refreshed");
   } catch (err) {
     console.error("Failed to refresh dashboard state:", err);
+  } finally {
+    _refreshInFlight = false;
+  }
+}
+
+// Prevent accidental double-clicks on action buttons
+const _busyActions = new Set();
+async function withBusy(key, fn) {
+  if (_busyActions.has(key)) {
+    showToast("Already queuing — please wait...");
+    return;
+  }
+  _busyActions.add(key);
+  try {
+    return await fn();
+  } finally {
+    setTimeout(() => _busyActions.delete(key), 1500);
   }
 }
 
@@ -623,6 +651,33 @@ async function enqueueInboxJob() {
   }
 }
 
+async function enqueueInboxGeminiWebAgentJob() {
+  const seriesName = document.getElementById("pi-series").value.trim();
+  const cStart = parseInt(document.getElementById("pi-start").value, 10);
+  const cEnd = parseInt(document.getElementById("pi-end").value, 10);
+  if (!seriesName || isNaN(cStart) || isNaN(cEnd)) {
+    showToast("Enter Series Name, Chapter Start, and Chapter End first!");
+    return;
+  }
+  const ports = getSelectedGeminiAgentPorts();
+  const cdMin = parseFloat(document.getElementById("gpro-agent-cd-min")?.value ?? "10");
+  const cdMax = parseFloat(document.getElementById("gpro-agent-cd-max")?.value ?? "15");
+  const res = await apiPost("/api/jobs/enqueue", {
+    action: "gemini-web-agent",
+    series_name: seriesName,
+    chapter_start: cStart,
+    chapter_end: cEnd,
+    skip_existing: true,
+    ports,
+    cooldown_min: isNaN(cdMin) ? 10 : cdMin,
+    cooldown_max: isNaN(cdMax) ? 15 : cdMax,
+  });
+  if (res && res.ok) {
+    showToast(`Queued Gemini Web Auto-Agent for ${seriesName} Ch.${cStart}–${cEnd}!`);
+    await refreshAll();
+  }
+}
+
 async function enqueueProRenderRangeJob() {
   const gpuEl = document.getElementById("pr-gpu-target");
   const gpuTarget = gpuEl ? gpuEl.value : "local";
@@ -853,14 +908,53 @@ function toggleCloudGpuPanel() {
   }
 }
 
+let _editingCloudWorkerId = null;
+
 async function saveCloudGpuConfig() {
+  const name = (document.getElementById("cloud-gpu-name")?.value || "").trim() || "Cloud GPU";
+  const provider = (document.getElementById("cloud-gpu-provider")?.value || "colab").trim();
   const url = (document.getElementById("cloud-gpu-url")?.value || "").trim();
   const token = (document.getElementById("cloud-gpu-token")?.value || "").trim();
-  const res = await apiPost("/api/cloud-gpu/config", { url, token });
+  if (!url || !token) {
+    showToast("Enter both Cloud Worker URL and Token", "error");
+    return;
+  }
+  const payload = { action: "upsert", name, provider, url, token, enabled: true };
+  if (_editingCloudWorkerId) {
+    payload.id = _editingCloudWorkerId;
+  }
+  const res = await apiPost("/api/cloud-gpu/config", payload);
+  if (res && res.ok) {
+    _editingCloudWorkerId = null;
+    if (document.getElementById("cloud-gpu-name")) document.getElementById("cloud-gpu-name").value = "";
+    if (document.getElementById("cloud-gpu-url")) document.getElementById("cloud-gpu-url").value = "";
+    if (document.getElementById("cloud-gpu-token")) document.getElementById("cloud-gpu-token").value = "";
+    renderCloudGpuStatus(res);
+    showToast(res.connected ? `Cloud GPU Pool: ${res.connected_count}/${res.total_enabled} connected` : "Saved Cloud Worker (currently offline)");
+  }
+}
+
+async function toggleCloudWorker(workerId, enabled) {
+  const res = await apiPost("/api/cloud-gpu/config", { action: "toggle", id: workerId, enabled });
   if (res && res.ok) {
     renderCloudGpuStatus(res);
-    showToast(res.connected ? `Connected to Cloud GPU: ${res.gpu_name}` : "Saved Cloud URL (worker currently offline)");
   }
+}
+
+async function removeCloudWorker(workerId) {
+  const res = await apiPost("/api/cloud-gpu/config", { action: "delete", id: workerId });
+  if (res && res.ok) {
+    renderCloudGpuStatus(res);
+    showToast("Removed Cloud GPU worker");
+  }
+}
+
+function editCloudWorker(workerId, name, provider, url) {
+  _editingCloudWorkerId = workerId;
+  if (document.getElementById("cloud-gpu-name")) document.getElementById("cloud-gpu-name").value = name || "";
+  if (document.getElementById("cloud-gpu-provider")) document.getElementById("cloud-gpu-provider").value = provider || "colab";
+  if (document.getElementById("cloud-gpu-url")) document.getElementById("cloud-gpu-url").value = url || "";
+  showToast(`Editing ${name} — update URL/Token and click + Add / Save Worker`);
 }
 
 async function refreshCloudGpuStatus(showFeedback = false) {
@@ -869,7 +963,7 @@ async function refreshCloudGpuStatus(showFeedback = false) {
     const data = await resp.json();
     renderCloudGpuStatus(data);
     if (showFeedback) {
-      showToast(data.connected ? `Cloud GPU OK (${data.gpu_name})` : (data.error || "Cloud GPU offline"));
+      showToast(data.connected ? `Cloud GPUs: ${data.connected_count}/${data.total_enabled} online` : (data.error || "Cloud GPUs offline"));
     }
   } catch (e) {
     // Ignore transient local polling errors
@@ -880,16 +974,47 @@ function renderCloudGpuStatus(data) {
   const dot = document.getElementById("dot-cloud-gpu");
   const txt = document.getElementById("txt-cloud-gpu");
   const tel = document.getElementById("cloud-gpu-telemetry");
+  const listEl = document.getElementById("cloud-gpu-workers-list");
   const warnBox = document.getElementById("cloud-gpu-warnings");
-  const urlInput = document.getElementById("cloud-gpu-url");
-  if (urlInput && data.url && !urlInput.value) {
-    urlInput.value = data.url;
+  const workers = Array.isArray(data.workers) ? data.workers : [];
+
+  if (listEl) {
+    if (workers.length === 0) {
+      listEl.innerHTML = "";
+    } else {
+      listEl.innerHTML = workers.map((w) => {
+        const isDisabled = w.enabled === false;
+        const isConn = !!w.connected;
+        const dotColor = isDisabled ? "#64748b" : (isConn ? ((w.warnings || []).length ? "#facc15" : "#4ade80") : "#f87171");
+        const statusText = isDisabled
+          ? "Disabled"
+          : isConn
+            ? `${escapeHtml(w.gpu_name || "GPU")} &bull; ${w.busy ? "Busy (1/1)" : "Ready"} &bull; VRAM ${w.vram_used_mb || 0}/${w.vram_total_mb || 0} MB (${w.gpu_util_pct || 0}%) &bull; Disk ${w.disk_free_gb || 0} GB &bull; Up ${((w.uptime_minutes || 0) / 60).toFixed(1)}h &bull; Done ${w.jobs_completed || 0}`
+            : escapeHtml(w.error || "Offline");
+        return `
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; padding:6px 10px; background:#0f172a; border:1px solid #1e293b; border-radius:6px; font-size:12px;">
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span style="color:${dotColor}; font-size:14px;">&#9679;</span>
+              <strong>${escapeHtml(w.name || w.id)}</strong>
+              <span style="background:#1e293b; color:#38bdf8; padding:1px 6px; border-radius:4px; font-size:11px; text-transform:uppercase;">${escapeHtml(w.provider || "colab")}</span>
+              <span style="color:#94a3b8;">${statusText}</span>
+            </div>
+            <div style="display:flex; align-items:center; gap:6px;">
+              <button class="btn btn-sm" onclick="editCloudWorker('${escapeHtml(w.id)}','${escapeHtml(w.name || "")}','${escapeHtml(w.provider || "colab")}','${escapeHtml(w.url || "")}')">Edit</button>
+              <button class="btn btn-sm" onclick="toggleCloudWorker('${escapeHtml(w.id)}', ${isDisabled ? "true" : "false"})">${isDisabled ? "Enable" : "Disable"}</button>
+              <button class="btn btn-sm" style="color:#f87171;" onclick="removeCloudWorker('${escapeHtml(w.id)}')">Remove</button>
+            </div>
+          </div>`;
+      }).join("");
+    }
   }
+
   if (!dot || !txt) return;
 
   if (!data.configured) {
     dot.className = "dot";
     txt.textContent = "Cloud GPU: Off";
+    if (tel) tel.textContent = "No enabled Cloud GPU workers — add a Colab / Kaggle / RunPod worker above.";
     if (warnBox) warnBox.style.display = "none";
     return;
   }
@@ -897,17 +1022,19 @@ function renderCloudGpuStatus(data) {
   if (data.connected) {
     const warns = Array.isArray(data.warnings) ? data.warnings : [];
     dot.className = warns.length > 0 ? "dot yellow" : "dot green";
-    const stateLabel = data.busy ? "Busy (1/1)" : "Ready";
-    txt.textContent = `Cloud ${data.gpu_name || "GPU"}: ${stateLabel}`;
+    const connCount = data.connected_count || 1;
+    const totCount = data.total_enabled || connCount;
+    const readyCount = data.ready_count ?? (data.busy ? 0 : 1);
+    txt.textContent = totCount > 1
+      ? `Cloud GPUs: ${connCount}/${totCount} (${readyCount} Ready)`
+      : `Cloud ${data.gpu_name || "GPU"}: ${data.busy ? "Busy (1/1)" : "Ready"}`;
     if (tel) {
-      const vram = `${data.vram_used_mb || 0}/${data.vram_total_mb || 0} MB`;
-      const upH = ((data.uptime_minutes || 0) / 60).toFixed(1);
-      tel.innerHTML = `<span style="color:#4ade80;">&#9679; Connected</span> &bull; <strong>${escapeHtml(data.gpu_name || "GPU")}</strong> &bull; VRAM: ${vram} (${data.gpu_util_pct || 0}%) &bull; Disk Free: <strong>${data.disk_free_gb || 0} GB</strong> &bull; Uptime: ${upH}h &bull; Completed: ${data.jobs_completed || 0}`;
+      tel.innerHTML = `<span style="color:#4ade80;">&#9679; ${connCount}/${totCount} Connected</span> &bull; ${readyCount} Ready, ${data.busy_count || 0} Busy &bull; Saving directly to local disk`;
     }
     if (warnBox) {
       if (warns.length > 0) {
         warnBox.style.display = "block";
-        warnBox.innerHTML = "<strong>&#9888; Colab Limit Warning:</strong> " + warns.map(escapeHtml).join(" | ");
+        warnBox.innerHTML = "<strong>&#9888; Cloud Limit Warning:</strong> " + warns.map(escapeHtml).join(" | ");
       } else {
         warnBox.style.display = "none";
       }
@@ -916,12 +1043,12 @@ function renderCloudGpuStatus(data) {
     dot.className = data.limit_alert ? "dot red" : "dot";
     txt.textContent = data.limit_alert ? "Cloud GPU: LIMIT/OFFLINE" : "Cloud GPU: Offline";
     if (tel) {
-      tel.innerHTML = `<span style="color:#f87171;">&#9679; Disconnected</span> — ${escapeHtml(data.error || "Check Colab session")}`;
+      tel.innerHTML = `<span style="color:#f87171;">&#9679; Disconnected</span> — ${escapeHtml(data.error || "Check Cloud GPU session")}`;
     }
     if (warnBox) {
       if (data.limit_alert) {
         warnBox.style.display = "block";
-        warnBox.innerHTML = `<strong>&#9888; Action Needed:</strong> ${escapeHtml(data.error || "Colab runtime stopped — reconnect or reset runtime in Colab.")}`;
+        warnBox.innerHTML = `<strong>&#9888; Action Needed:</strong> ${escapeHtml(data.error || "Cloud runtime stopped — reconnect or reset runtime.")}`;
       } else {
         warnBox.style.display = "none";
       }
@@ -1147,7 +1274,114 @@ async function openGeminiProImporterForChapter(seriesSlug, seriesName, chapter) 
   }
   const box = document.getElementById("gemini-pro-importer");
   if (box) box.style.display = "block";
+  const chNow = parseInt(document.getElementById("studio-chapter-select")?.value, 10);
+  if (!isNaN(chNow)) {
+    const sIn = document.getElementById("gpro-agent-start");
+    const eIn = document.getElementById("gpro-agent-end");
+    if (sIn) sIn.value = String(chNow);
+    if (eIn) eIn.value = String(chNow + 4);
+  }
   await prepareGeminiProPack();
+}
+
+function getSelectedGeminiAgentPorts() {
+  const checked = Array.from(document.querySelectorAll(".gpro-acc-cb:checked"))
+    .map((el) => parseInt(el.value, 10))
+    .filter((n) => !isNaN(n) && n > 0);
+  return checked.length > 0 ? checked : [9222];
+}
+
+async function launchGeminiAgentBrowser(port = 9222) {
+  const targetPort = parseInt(port, 10) || 9222;
+  const statusEl = document.getElementById("gpro-status");
+  if (statusEl) {
+    statusEl.innerHTML = `<span style="color:#c084fc;">&#127760; Launching persistent Chrome Agent Browser on port ${targetPort}...</span>`;
+  }
+  const res = await apiPost("/api/studio/gemini-web-agent/browser", { port: targetPort });
+  if (res && res.ok) {
+    if (statusEl) {
+      statusEl.innerHTML = `<span style="color:#4ade80;">&#9989; ${escapeHtml(res.message)}</span>`;
+    }
+    showToast(res.message || `Chrome Agent Browser ready on port ${targetPort}!`);
+  } else {
+    if (statusEl) {
+      statusEl.innerHTML = `<span style="color:#f87171;">Error launching Chrome (${targetPort}): ${escapeHtml(res?.error || "Unknown error")}</span>`;
+    }
+    showToast(res?.error || "Failed to launch Chrome Agent Browser");
+  }
+}
+
+async function runGeminiWebAutoAgentSingle() {
+  const seriesSel = document.getElementById("studio-series-select");
+  const slug = seriesSel?.value;
+  const seriesName = _resolveCleanStudioSeriesName(slug, seriesSel);
+  const ch = parseInt(document.getElementById("studio-chapter-select")?.value, 10);
+  if (!slug || isNaN(ch)) {
+    showToast("Select a series and chapter first!");
+    return;
+  }
+  const ports = getSelectedGeminiAgentPorts();
+  const statusEl = document.getElementById("gpro-status");
+  if (statusEl) {
+    statusEl.innerHTML = `<span style="color:#38bdf8;">&#129302; Queued Gemini Web Auto-Agent for <strong>${escapeHtml(seriesName)} Ch.${ch}</strong> on port ${ports[0]}! Watch the Chrome Agent window &amp; Job Queue below...</span>`;
+  }
+  const res = await apiPost("/api/jobs/enqueue", {
+    action: "gemini-web-agent",
+    series_slug: slug,
+    series_name: seriesName,
+    chapter: ch,
+    skip_existing: false,
+    ports: [ports[0]],
+  });
+  if (res && res.ok) {
+    showToast(`Started Gemini Web Auto-Agent for ${seriesName} Ch.${ch}!`);
+    await refreshAll();
+  }
+}
+
+async function runGeminiWebAutoAgentBatch() {
+  return withBusy("gemini-batch", _runGeminiWebAutoAgentBatch);
+}
+
+async function _runGeminiWebAutoAgentBatch() {
+  const seriesSel = document.getElementById("studio-series-select");
+  const slug = seriesSel?.value;
+  const seriesName = _resolveCleanStudioSeriesName(slug, seriesSel);
+  const cStart = parseInt(document.getElementById("gpro-agent-start")?.value, 10);
+  const cEnd = parseInt(document.getElementById("gpro-agent-end")?.value, 10);
+  const skipExisting = Boolean(document.getElementById("gpro-agent-skip-existing")?.checked);
+  const ports = getSelectedGeminiAgentPorts();
+  const cdMin = parseFloat(document.getElementById("gpro-agent-cd-min")?.value ?? "10");
+  const cdMax = parseFloat(document.getElementById("gpro-agent-cd-max")?.value ?? "15");
+  if (!slug || isNaN(cStart) || isNaN(cEnd) || cEnd < cStart) {
+    showToast("Select a valid From/To chapter range!");
+    return;
+  }
+  const effMin = isNaN(cdMin) ? 10 : Math.max(0, cdMin);
+  const effMax = isNaN(cdMax) ? 15 : Math.max(effMin, cdMax);
+  const statusEl = document.getElementById("gpro-status");
+  if (statusEl) {
+    statusEl.innerHTML = `<span style="color:#4ade80;">&#128640; Queued Multi-Chapter Gemini Web Auto-Agent for <strong>${escapeHtml(seriesName)} Ch.${cStart}–${cEnd}</strong> (${ports.length} account(s), ${effMin}–${effMax}s sleep)!</span>`;
+  }
+  const res = await apiPost("/api/jobs/enqueue", {
+    action: "gemini-web-agent",
+    series_slug: slug,
+    series_name: seriesName,
+    chapter_start: cStart,
+    chapter_end: cEnd,
+    skip_existing: skipExisting,
+    ports,
+    cooldown_min: effMin,
+    cooldown_max: effMax,
+  });
+  if (res && res.ok) {
+    if (res.duplicates) {
+      showToast(`Already in queue: ${seriesName} Ch.${cStart}–${cEnd} (duplicate ignored)`);
+    } else {
+      showToast(`Started Gemini Web Auto-Agent for ${seriesName} Ch.${cStart}–${cEnd} (${ports.length} account(s))!`);
+    }
+    await refreshAll(true);
+  }
 }
 
 function _resolveCleanStudioSeriesName(slug, seriesSel) {
@@ -1195,6 +1429,27 @@ function openGeminiProSheetsFolder() {
   }
 }
 
+function _extractClientJsonObject(rawText) {
+  let txt = (rawText || "").trim();
+  const fenceMatch = txt.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch) txt = fenceMatch[1].trim();
+  const firstBrace = txt.indexOf("{");
+  const firstBracket = txt.indexOf("[");
+  let start = -1;
+  let end = -1;
+  if (firstBrace !== -1 && (firstBracket === -1 || firstBrace < firstBracket)) {
+    start = firstBrace;
+    end = txt.lastIndexOf("}");
+  } else if (firstBracket !== -1) {
+    start = firstBracket;
+    end = txt.lastIndexOf("]");
+  }
+  if (start !== -1 && end > start) {
+    txt = txt.slice(start, end + 1);
+  }
+  return JSON.parse(txt);
+}
+
 async function importGeminiProScript() {
   const seriesSel = document.getElementById("studio-series-select");
   const slug = seriesSel?.value;
@@ -1205,12 +1460,52 @@ async function importGeminiProScript() {
     showToast("Select a chapter and paste the JSON from Gemini Pro first!");
     return;
   }
-  const res = await apiPost("/api/studio/gemini-pro-import", {
+  let res = await apiPost("/api/studio/gemini-pro-import", {
     series_slug: slug,
     series_name: seriesName,
     chapter: ch,
     raw_json: rawJson,
   });
+
+  // Seamless fallback if the background Python server hasn't been restarted yet
+  if (res && !res.ok && String(res.error || "").includes("resolve_character")) {
+    try {
+      const parsed = _extractClientJsonObject(rawJson);
+      const scenesArr = Array.isArray(parsed) ? parsed : (parsed.scenes || []);
+      const origSpeakers = [];
+      const sanitizedScenes = [];
+      for (const sc of scenesArr) {
+        if (!sc || typeof sc !== "object") continue;
+        const hindiTxt = String(sc.hindi_text || sc.narration_text || sc.dialogue || "").trim();
+        if (!hindiTxt) continue;
+        origSpeakers.push(String(sc.speaker || "Narrator").trim());
+        sanitizedScenes.push({ ...sc, speaker: "Narrator", speaker_gender: "narrator" });
+      }
+      const safePayload = Array.isArray(parsed)
+        ? sanitizedScenes
+        : { ...parsed, scenes: sanitizedScenes };
+      res = await apiPost("/api/studio/gemini-pro-import", {
+        series_slug: slug,
+        series_name: seriesName,
+        chapter: ch,
+        raw_json: JSON.stringify(safePayload),
+      });
+      if (res && res.ok && origSpeakers.length > 0) {
+        const patchScenes = origSpeakers.map((spk, idx) => ({
+          scene_id: `scene_${String(idx + 1).padStart(3, "0")}`,
+          speaker: spk,
+        }));
+        await apiPost("/api/manifest/update", {
+          series_slug: slug,
+          chapter: ch,
+          scenes: patchScenes,
+        });
+      }
+    } catch (fallbackErr) {
+      console.error("Fallback import error:", fallbackErr);
+    }
+  }
+
   if (res && res.ok) {
     showToast(`Imported ${res.scene_count} scenes for Ch.${ch} ("${res.title}")! Ready to Render!`);
     document.getElementById("gpro-json-input").value = "";

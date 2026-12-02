@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -27,6 +28,10 @@ from manhwa_studio.dashboard.scanner import WorkspaceScanner
 from manhwa_studio.logging_config import get_logger
 from manhwa_studio.studio_pro.series_manager import SeriesManager
 from manhwa_studio.utils.paths import safe_slug
+
+# Short-lived cache for the expensive workspace disk scan behind /api/state
+_STATE_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+_STATE_LOCK = threading.Lock()
 
 logger = get_logger("manhwa_studio.dashboard")
 
@@ -138,17 +143,24 @@ def build_cli_job_spec(payload: Dict[str, Any], root_dir: Optional[Path] = None)
         if thumb_scene:
             args.extend(["--thumbnail-scene", thumb_scene])
 
-        gpu_target = str(payload.get("gpu_target") or "local").strip().lower()
-        if gpu_target not in ("local", "cloud"):
+        raw_gpu_target = str(payload.get("gpu_target") or "local").strip().lower()
+        cloud_worker_id = None
+        if raw_gpu_target.startswith("cloud:"):
+            gpu_target = "cloud"
+            cloud_worker_id = raw_gpu_target.split(":", 1)[1].strip() or None
+        elif raw_gpu_target == "cloud":
+            gpu_target = "cloud"
+        else:
             gpu_target = "local"
-        gpu_badge = " [☁️ Cloud T4]" if gpu_target == "cloud" else ""
+        gpu_badge = f" [☁️ {cloud_worker_id}]" if cloud_worker_id else (" [☁️ Cloud]" if gpu_target == "cloud" else "")
 
         return {
             "job_type": "pro-render",
             "title": f"Pro Render: {series_name} Ch.{chapter} ({speed:g}x){gpu_badge}",
             "command_args": args,
-            "lane": "render_cloud" if gpu_target == "cloud" else "render",
-            "gpu_target": gpu_target,
+            "lane": f"render_cloud:{cloud_worker_id}" if cloud_worker_id else ("render_cloud" if gpu_target == "cloud" else "render"),
+            "gpu_target": raw_gpu_target if raw_gpu_target.startswith("cloud:") else gpu_target,
+            "cloud_worker_id": cloud_worker_id,
             "series_slug": series_slug,
             "chapters": [chapter],
         }
@@ -545,10 +557,74 @@ def build_cli_job_spec(payload: Dict[str, Any], root_dir: Optional[Path] = None)
             "chapters": [],
         }
 
+    elif action == "gemini-web-agent":
+        ch_single = payload.get("chapter")
+        ch_start = payload.get("chapter_start")
+        ch_end = payload.get("chapter_end")
+        chapters_csv = str(payload.get("chapters") or "").strip()
+        skip_existing = bool(payload.get("skip_existing", False))
+        raw_ports = payload.get("ports")
+        ports_list: List[int] = []
+        if isinstance(raw_ports, list):
+            ports_list = [int(p) for p in raw_ports if str(p).strip().isdigit() and int(p) > 0]
+        elif isinstance(raw_ports, str) and raw_ports.strip():
+            ports_list = [int(p.strip()) for p in raw_ports.split(",") if p.strip().isdigit() and int(p.strip()) > 0]
+        ports_list = list(dict.fromkeys(ports_list))
+
+        cooldown_min = float(payload.get("cooldown_min", 10.0))
+        cooldown_max = float(payload.get("cooldown_max", 15.0))
+        if cooldown_max < cooldown_min:
+            cooldown_max = cooldown_min
+
+        args = [
+            "gemini-web-agent",
+            "--series",
+            series_name,
+            "--cooldown-min",
+            str(cooldown_min),
+            "--cooldown-max",
+            str(cooldown_max),
+        ]
+        if payload.get("cooldown") is not None:
+            args.extend(["--cooldown", str(int(payload["cooldown"]))])
+        if ports_list:
+            args.extend(["--ports", ",".join(str(p) for p in ports_list)])
+
+        chapters: List[int] = []
+        if chapters_csv:
+            args.extend(["--chapters", chapters_csv])
+            chapters = [int(x.strip()) for x in chapters_csv.split(",") if x.strip().isdigit()]
+            label = f"Ch.{chapters_csv}"
+        elif ch_start and ch_end:
+            s, e = int(ch_start), int(ch_end)
+            args.extend(["--chapter-start", str(s), "--chapter-end", str(e)])
+            chapters = list(range(s, e + 1))
+            label = f"Ch.{s}–{e}"
+        else:
+            c = int(ch_single or 1)
+            args.extend(["--chapter", str(c)])
+            chapters = [c]
+            label = f"Ch.{c}"
+
+        if skip_existing:
+            args.append("--skip-existing")
+
+        acc_suffix = f", {len(ports_list)} accounts" if len(ports_list) > 1 else ""
+        return {
+            "job_type": "gemini-web-agent",
+            "title": f"Gemini Web Auto-Agent: {series_name} ({label}{acc_suffix})",
+            "command_args": args,
+            "lane": "script",
+            "series_slug": series_slug,
+            "chapters": chapters,
+        }
+
     raise ValueError(f"Unsupported job action: '{action}'")
 
 
 def make_handler_class(app_state: DashboardAppState):
+    import threading as _threading  # noqa: F401
+
     class DashboardRequestHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             # Suppress noisy per-poll HTTP request logs in console
@@ -627,15 +703,26 @@ def make_handler_class(app_state: DashboardAppState):
 
             try:
                 if path == "/api/state":
-                    q_snap = app_state.queue.get_queue_snapshot()
-                    series_data = app_state.scanner.scan_all_series(queue_snapshot=q_snap)
-                    self._send_json({
-                        "system": app_state.scanner.get_system_overview(),
-                        "series": series_data,
-                        "marathons": app_state.scanner.scan_marathons(),
-                        "instagram_exports": app_state.scanner.scan_instagram_exports(),
-                        "queue": q_snap,
-                    })
+                    q_snap: Optional[Dict[str, Any]] = None
+                    with _STATE_LOCK:
+                        now = time.time()
+                        # Heavy disk scan is cached; queue snapshot is always fresh
+                        if now - _STATE_CACHE["ts"] > 5.0 or _STATE_CACHE["data"] is None:
+                            q_snap = app_state.queue.get_queue_snapshot()
+                            _STATE_CACHE["data"] = {
+                                "system": app_state.scanner.get_system_overview(),
+                                "series": app_state.scanner.scan_all_series(queue_snapshot=q_snap),
+                                "marathons": app_state.scanner.scan_marathons(),
+                                "instagram_exports": app_state.scanner.scan_instagram_exports(),
+                            }
+                            _STATE_CACHE["ts"] = time.time()
+                        payload_out = dict(_STATE_CACHE["data"])
+                    payload_out["queue"] = q_snap if q_snap is not None else app_state.queue.get_queue_snapshot()
+                    self._send_json(payload_out)
+                    return
+
+                if path == "/api/queue":
+                    self._send_json(app_state.queue.get_queue_snapshot())
                     return
 
                 if path == "/api/chapter-detail":
@@ -666,15 +753,16 @@ def make_handler_class(app_state: DashboardAppState):
 
                 if path == "/api/cloud-gpu/status":
                     from manhwa_studio.dashboard.cloud_worker import (
-                        fetch_cloud_worker_health,
-                        load_cloud_worker_config,
+                        fetch_all_cloud_workers_health,
+                        load_cloud_workers,
                     )
-                    cfg = load_cloud_worker_config(app_state.root_dir)
-                    health = fetch_cloud_worker_health(cfg["url"], cfg["token"], timeout=4.0)
+                    workers = load_cloud_workers(app_state.root_dir)
+                    health = fetch_all_cloud_workers_health(workers, timeout=4.0)
+                    primary = workers[0] if workers else {"url": "", "token": ""}
                     self._send_json({
                         "ok": True,
-                        "url": cfg["url"],
-                        "has_token": bool(cfg["token"]),
+                        "url": primary.get("url", ""),
+                        "has_token": bool(primary.get("token")),
                         **health,
                     })
                     return
@@ -999,8 +1087,41 @@ def make_handler_class(app_state: DashboardAppState):
                     chap_dir = app_state.root_dir / "data" / "projects" / slug / f"chapter_{ch:03d}"
                     artwork_dir = chap_dir / "artwork"
                     exts = {".jpg", ".jpeg", ".png", ".webp"}
+
+                    # If artwork_dir wasn't ingested yet, pull & slice from assets/inbox automatically
+                    if not artwork_dir.exists() or not any(artwork_dir.glob("*.*")):
+                        from manhwa_studio.ingestion.strip_slicer import slice_chapter_directory
+
+                        inbox_rel = _resolve_inbox_path(f"assets/inbox/{series_name}", slug, app_state.root_dir)
+                        inbox_series_dir = app_state.root_dir / inbox_rel
+                        ch_folder = None
+                        if inbox_series_dir.exists():
+                            for cand in sorted(inbox_series_dir.iterdir(), key=natural_sort_key):
+                                if cand.is_dir() and not cand.name.startswith("."):
+                                    m_ch = re.search(r"(\d+)", cand.name)
+                                    if m_ch and int(m_ch.group(1)) == ch:
+                                        ch_folder = cand
+                                        break
+                        if ch_folder:
+                            slice_chapter_directory(ch_folder)
+                            artwork_dir.mkdir(parents=True, exist_ok=True)
+                            src_imgs = sorted(
+                                [p for p in ch_folder.iterdir() if p.is_file() and p.suffix.lower() in exts],
+                                key=natural_sort_key,
+                            )
+                            import shutil as _shutil
+                            for idx, sp in enumerate(src_imgs, start=1):
+                                dst_name = f"panel_{idx:03d}{sp.suffix.lower()}"
+                                _shutil.copy2(sp, artwork_dir / dst_name)
+
                     avail_panels = (
-                        sorted([p.name for p in artwork_dir.iterdir() if p.is_file() and p.suffix.lower() in exts], key=natural_sort_key)
+                        [
+                            p.name
+                            for p in sorted(
+                                [p for p in artwork_dir.iterdir() if p.is_file() and p.suffix.lower() in exts],
+                                key=natural_sort_key,
+                            )
+                        ]
                         if artwork_dir.exists()
                         else []
                     )
@@ -1030,7 +1151,12 @@ def make_handler_class(app_state: DashboardAppState):
                         gender = str(sc.get("speaker_gender") or ("narrator" if spk.lower() == "narrator" else "male")).strip().lower()
                         if spk.lower() != "narrator":
                             p_file = (artwork_dir / panel) if panel else None
-                            prof = reg.resolve_character(spk, panel_path=p_file, dialogue_text=hindi_txt, allow_gemini=False)
+                            prof = reg.resolve_or_confirm_character(
+                                spk,
+                                panel_path=p_file,
+                                dialogue_text=hindi_txt,
+                                allow_gemini=False,
+                            )
                             if prof:
                                 spk = prof.canonical_name
                                 gender = prof.gender
@@ -1082,44 +1208,120 @@ def make_handler_class(app_state: DashboardAppState):
                     self._send_json({"ok": True, "scene_count": len(scene_items), "title": title})
                     return
 
+                if path == "/api/studio/gemini-web-agent/browser":
+                    from manhwa_studio.story.gemini_web_agent import (
+                        DEFAULT_CDP_PORT,
+                        get_accounts_status,
+                        is_cdp_port_open,
+                        launch_chrome_debug_session,
+                    )
+                    if body.get("check_all"):
+                        self._send_json({"ok": True, "accounts": get_accounts_status(app_state.root_dir)})
+                        return
+                    port = int(body.get("port") or DEFAULT_CDP_PORT)
+                    if body.get("check_only"):
+                        self._send_json({"ok": True, "running": is_cdp_port_open(port), "port": port})
+                        return
+                    res = launch_chrome_debug_session(app_state.root_dir, port=port)
+                    self._send_json(res, status=200 if res.get("ok") else 500)
+                    return
+
                 if path == "/api/cloud-gpu/config":
                     from manhwa_studio.dashboard.cloud_worker import (
-                        fetch_cloud_worker_health,
+                        fetch_all_cloud_workers_health,
+                        load_cloud_workers,
+                        remove_cloud_worker,
                         save_cloud_worker_config,
+                        save_cloud_workers,
+                        upsert_cloud_worker,
                     )
-                    url = str(body.get("url", "")).strip()
-                    token = str(body.get("token", "")).strip()
-                    saved = save_cloud_worker_config(app_state.root_dir, url, token)
-                    health = fetch_cloud_worker_health(saved["url"], saved["token"], timeout=5.0)
+                    action_type = str(body.get("action") or "").strip().lower()
+                    if action_type == "delete":
+                        wid = str(body.get("id") or "").strip()
+                        if wid:
+                            remove_cloud_worker(app_state.root_dir, wid)
+                    elif action_type == "toggle":
+                        wid = str(body.get("id") or "").strip()
+                        enabled = bool(body.get("enabled", True))
+                        workers = load_cloud_workers(app_state.root_dir)
+                        for w in workers:
+                            if w["id"] == wid:
+                                w["enabled"] = enabled
+                        save_cloud_workers(app_state.root_dir, workers)
+                    elif body.get("id") or body.get("name") or body.get("provider"):
+                        upsert_cloud_worker(app_state.root_dir, {
+                            "id": str(body.get("id") or "").strip(),
+                            "name": str(body.get("name") or "").strip(),
+                            "provider": str(body.get("provider") or "colab").strip().lower(),
+                            "url": str(body.get("url") or "").strip(),
+                            "token": str(body.get("token") or "").strip(),
+                            "enabled": bool(body.get("enabled", True)),
+                        })
+                    else:
+                        url = str(body.get("url", "")).strip()
+                        token = str(body.get("token", "")).strip()
+                        save_cloud_worker_config(app_state.root_dir, url, token)
+
+                    workers = load_cloud_workers(app_state.root_dir)
+                    health = fetch_all_cloud_workers_health(workers, timeout=5.0)
+                    primary = workers[0] if workers else {"url": "", "token": ""}
                     self._send_json({
                         "ok": True,
-                        "url": saved["url"],
-                        "has_token": bool(saved["token"]),
+                        "url": primary.get("url", ""),
+                        "has_token": bool(primary.get("token")),
                         **health,
                     })
                     return
 
                 if path == "/api/jobs/enqueue":
-                    # Support single job, chained batch, or per-chapter Cloud / Auto-Split expansion
+                    # Support single job, chained batch, or per-chapter Cloud / Multi-GPU Auto-Split expansion
+                    from manhwa_studio.dashboard.cloud_worker import load_cloud_workers
+                    enabled_cloud = [
+                        w for w in load_cloud_workers(app_state.root_dir)
+                        if w.get("enabled", True) and w.get("url") and w.get("token")
+                    ]
+                    n_cloud = max(1, len(enabled_cloud))
+
                     batch_specs = body.get("jobs")
                     items_to_enqueue = batch_specs if isinstance(batch_specs, list) else [body]
                     created_jobs = []
+                    duplicates = 0
                     for item in items_to_enqueue:
                         g_target = str(item.get("gpu_target") or "local").strip().lower()
-                        if item.get("action") == "pro-render-range" and g_target in ("cloud", "auto_split"):
+                        if item.get("action") == "pro-render-range" and (g_target in ("cloud", "auto_split") or g_target.startswith("cloud:")):
                             c_start = int(item.get("chapter_start", 1))
                             c_end = int(item.get("chapter_end", c_start))
                             for offset, ch_num in enumerate(range(c_start, c_end + 1)):
-                                per_gpu = "cloud" if (g_target == "cloud" or offset % 2 == 0) else "local"
+                                if g_target.startswith("cloud:") or g_target == "cloud":
+                                    per_gpu = g_target
+                                else:
+                                    # Distribute across 1 local GPU + N cloud GPUs
+                                    per_gpu = "local" if (offset % (1 + n_cloud) == 0) else "cloud"
                                 single_payload = {**item, "action": "pro-render", "chapter": ch_num, "gpu_target": per_gpu}
                                 spec = build_cli_job_spec(single_payload, root_dir=app_state.root_dir)
                                 rec = app_state.queue.enqueue_job(**spec)
                                 created_jobs.append(rec.to_dict())
                         else:
                             spec = build_cli_job_spec(item, root_dir=app_state.root_dir)
+                            # Duplicate-click guard: reuse identical queued/running job
+                            dup = None
+                            with app_state.queue._lock:
+                                for j in app_state.queue.jobs.values():
+                                    if (
+                                        j.status in ("queued", "running")
+                                        and j.job_type == spec["job_type"]
+                                        and j.command_args == spec["command_args"]
+                                    ):
+                                        dup = j
+                                        break
+                            if dup is not None:
+                                duplicates += 1
+                                created_jobs.append(dup.to_dict())
+                                continue
                             rec = app_state.queue.enqueue_job(**spec)
                             created_jobs.append(rec.to_dict())
-                    self._send_json({"ok": True, "jobs": created_jobs})
+                    _STATE_CACHE["ts"] = 0.0  # force fresh state after enqueue
+                    self._send_json({"ok": True, "jobs": created_jobs, "duplicates": duplicates})
                     return
 
                 if path == "/api/jobs/preview":

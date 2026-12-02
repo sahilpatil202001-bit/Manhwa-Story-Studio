@@ -29,6 +29,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -168,6 +169,10 @@ def run_cloud_worker_server(host: str = "0.0.0.0", port: int = 8766, token: Opti
                 self._send_json({"ok": False, "error": "Unauthorized (invalid X-Cloud-Token)"}, HTTPStatus.UNAUTHORIZED)
                 return
 
+            if self.path == "/ping":
+                self._send_json({"ok": True, "ts": time.time()})
+                return
+
             if self.path == "/health":
                 telem = collect_gpu_and_system_telemetry()
                 with state._lock:
@@ -262,6 +267,8 @@ def run_cloud_worker_server(host: str = "0.0.0.0", port: int = 8766, token: Opti
                 cold_open = (self.headers.get("X-Cold-Open") or "1") == "1"
                 outro = (self.headers.get("X-Outro") or "0") == "1"
                 burn_subs = (self.headers.get("X-Burn-Subtitles") or "0") == "1"
+                thumb_caps = (self.headers.get("X-Thumbnail-Captions") or "0") == "1"
+                thumb_scene = (self.headers.get("X-Thumbnail-Scene") or "").strip()
                 rebuild = (self.headers.get("X-Rebuild") or "0") == "1"
                 panel_layout = (self.headers.get("X-Panel-Layout") or "hybrid").strip()
 
@@ -269,17 +276,33 @@ def run_cloud_worker_server(host: str = "0.0.0.0", port: int = 8766, token: Opti
                 job_dir = state.work_root / job_id
                 chap_dir = job_dir / "chapter"
                 chap_dir.mkdir(parents=True, exist_ok=True)
+                cloud_render_env: Dict[str, str] = {}
 
-                # Extract uploaded chapter bundle (artwork/, scripts/, project.yaml, optional registry.json)
+                # Extract uploaded chapter bundle (artwork/, scripts/, project.yaml, optional registry & voice configs)
                 with zipfile.ZipFile(io.BytesIO(body), "r") as zf:
                     for member in zf.namelist():
                         norm = member.replace("\\", "/").lstrip("/")
                         if ".." in norm.split("/"):
                             continue
-                        if norm == "registry.json":
+                        if norm == "_cloud_render_env.json":
+                            try:
+                                parsed_env = json.loads(zf.read(member).decode("utf-8"))
+                                if isinstance(parsed_env, dict):
+                                    cloud_render_env = {str(k): str(v) for k, v in parsed_env.items() if v is not None}
+                            except Exception:
+                                pass
+                        elif norm == "registry.json":
                             reg_dst = state.root_dir / "configs" / "character_registry" / series_slug / "registry.json"
                             reg_dst.parent.mkdir(parents=True, exist_ok=True)
                             reg_dst.write_bytes(zf.read(member))
+                        elif norm == "global_voice_defaults.yaml":
+                            gvd_dst = state.root_dir / "configs" / "global_voice_defaults.yaml"
+                            gvd_dst.parent.mkdir(parents=True, exist_ok=True)
+                            gvd_dst.write_bytes(zf.read(member))
+                        elif norm == "series_profile.yaml":
+                            sp_dst = state.root_dir / "configs" / "series_profiles" / f"{series_slug}.yaml"
+                            sp_dst.parent.mkdir(parents=True, exist_ok=True)
+                            sp_dst.write_bytes(zf.read(member))
                         else:
                             dst = chap_dir / norm
                             if norm.endswith("/"):
@@ -313,15 +336,27 @@ def run_cloud_worker_server(host: str = "0.0.0.0", port: int = 8766, token: Opti
                         ]
                         if burn_subs:
                             cmd.append("--burn-subtitles")
+                        if thumb_caps:
+                            cmd.append("--thumbnail-captions")
+                        if thumb_scene:
+                            cmd.extend(["--thumbnail-scene", thumb_scene])
                         if rebuild:
                             cmd.append("--rebuild-segments")
 
                         env = os.environ.copy()
+                        # Mirror local voice & video quality settings for 100% parity
+                        for k, v in cloud_render_env.items():
+                            if k in ("STUDIO_FONT_LATIN", "STUDIO_FONT_HINDI") and (":\\" in v or v.startswith("C:")):
+                                continue  # Keep Linux fonts on Cloud GPU
+                            env[k] = v
+
                         # Cloud GPU Worker handles Voice (F5-Hindi) + Video Rendering (NVENC) ONLY.
                         # Scriptwriting is done by Gemini API before sending the chapter to the worker.
                         env.pop("GEMINI_API_KEY", None)
                         env.pop("GEMINI_API_KEYS", None)
-                        env["TTS_PROVIDER"] = "f5_hindi"
+                        env.setdefault("TTS_PROVIDER", "f5_hindi")
+                        if env.get("TTS_PROVIDER", "").strip().lower() in ("", "auto"):
+                            env["TTS_PROVIDER"] = "f5_hindi"
                         env["LLM_PROVIDER"] = "ollama"  # Ensures zero Gemini calls during render/voice stage
                         env["STUDIO_DISABLE_GPU"] = "0"
                         env["STUDIO_PANEL_LAYOUT"] = panel_layout
@@ -349,21 +384,8 @@ def run_cloud_worker_server(host: str = "0.0.0.0", port: int = 8766, token: Opti
                         job_rec["return_code"] = ret
 
                         if ret == 0:
-                            # Auto-backup finished exports to Google Drive if mounted (safety net!)
-                            drive_exports = Path("/content/drive/MyDrive/manhwa_exports") / f"{series_slug}_ch{chapter:03d}"
-                            if Path("/content/drive/MyDrive").exists():
-                                try:
-                                    drive_exports.mkdir(parents=True, exist_ok=True)
-                                    exp_dir = chap_dir / "exports"
-                                    if exp_dir.exists():
-                                        for ef in exp_dir.glob("*"):
-                                            if ef.is_file():
-                                                shutil.copy2(ef, drive_exports / ef.name)
-                                    logs_q.append(f"[Cloud T4] Backed up exports to Google Drive: {drive_exports}")
-                                except Exception as drv_err:
-                                    logs_q.append(f"[Cloud T4] Drive backup skipped: {drv_err}")
-
                             # Package ONLY essential outputs using ZIP_STORED (MP4 is already compressed -> 20x faster & 4x smaller!)
+                            # Stored directly on local machine on download (no Google Drive copy overhead).
                             res_zip = Path(job_rec["result_zip"])
                             with zipfile.ZipFile(res_zip, "w", zipfile.ZIP_STORED) as ozf:
                                 for sub in ("exports", "reports", "subtitles", "scripts"):
@@ -424,26 +446,159 @@ def run_cloud_worker_server(host: str = "0.0.0.0", port: int = 8766, token: Opti
 # Local Dashboard Client Helpers (Runs on Local Windows PC)
 # ---------------------------------------------------------------------------
 
-def load_cloud_worker_config(root_dir: Path) -> Dict[str, str]:
+def _normalize_worker_entry(raw: Dict[str, Any], idx: int = 1) -> Dict[str, Any]:
+    wid = str(raw.get("id") or f"cloud_{idx}").strip() or f"cloud_{idx}"
+    name = str(raw.get("name") or f"Cloud GPU {idx}").strip() or f"Cloud GPU {idx}"
+    provider = str(raw.get("provider") or "colab").strip().lower() or "colab"
+    url = str(raw.get("url") or "").strip().rstrip("/")
+    token = str(raw.get("token") or "").strip()
+    enabled = bool(raw.get("enabled", True))
+    return {
+        "id": wid,
+        "name": name,
+        "provider": provider,
+        "url": url,
+        "token": token,
+        "enabled": enabled,
+    }
+
+
+def load_cloud_workers(root_dir: Path) -> List[Dict[str, Any]]:
+    """Load all configured Cloud GPU workers (supports both multi-worker and legacy single-worker JSON)."""
     cfg_file = root_dir / "data" / "cloud_worker_config.json"
-    url = os.environ.get("STUDIO_CLOUD_WORKER_URL", "").strip()
-    token = os.environ.get("STUDIO_CLOUD_TOKEN", "").strip()
+    workers: List[Dict[str, Any]] = []
     if cfg_file.exists():
         try:
             data = json.loads(cfg_file.read_text(encoding="utf-8"))
-            url = str(data.get("url") or url).strip()
-            token = str(data.get("token") or token).strip()
+            if isinstance(data, dict) and isinstance(data.get("workers"), list):
+                for idx, w in enumerate(data["workers"], start=1):
+                    if isinstance(w, dict):
+                        workers.append(_normalize_worker_entry(w, idx))
+            elif isinstance(data, dict) and (data.get("url") or data.get("token")):
+                workers.append(
+                    _normalize_worker_entry(
+                        {
+                            "id": "cloud_1",
+                            "name": "Colab Cloud GPU 1",
+                            "provider": "colab",
+                            "url": data.get("url", ""),
+                            "token": data.get("token", ""),
+                            "enabled": True,
+                        },
+                        1,
+                    )
+                )
         except Exception:
             pass
-    return {"url": url.rstrip("/"), "token": token}
+
+    if not workers:
+        env_url = os.environ.get("STUDIO_CLOUD_WORKER_URL", "").strip().rstrip("/")
+        env_tok = os.environ.get("STUDIO_CLOUD_TOKEN", "").strip()
+        if env_url or env_tok:
+            workers.append(
+                _normalize_worker_entry(
+                    {
+                        "id": "cloud_1",
+                        "name": "Cloud GPU 1",
+                        "provider": "colab",
+                        "url": env_url,
+                        "token": env_tok,
+                        "enabled": True,
+                    },
+                    1,
+                )
+            )
+    return workers
+
+
+def save_cloud_workers(root_dir: Path, workers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Persist the list of Cloud GPU workers to data/cloud_worker_config.json."""
+    cfg_file = root_dir / "data" / "cloud_worker_config.json"
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    normalized: List[Dict[str, Any]] = []
+    seen_ids = set()
+    for idx, w in enumerate(workers, start=1):
+        entry = _normalize_worker_entry(w, idx)
+        while entry["id"] in seen_ids:
+            entry["id"] = f"{entry['id']}_{idx}"
+        seen_ids.add(entry["id"])
+        normalized.append(entry)
+    cfg_file.write_text(json.dumps({"workers": normalized}, indent=2), encoding="utf-8")
+    return normalized
+
+
+def upsert_cloud_worker(root_dir: Path, worker: Dict[str, Any]) -> Dict[str, Any]:
+    """Add or update a single Cloud GPU worker by id."""
+    workers = load_cloud_workers(root_dir)
+    wid = str(worker.get("id") or "").strip()
+    if not wid:
+        wid = f"cloud_{int(time.time())}_{secrets.token_hex(2)}"
+    updated_entry = _normalize_worker_entry({**worker, "id": wid}, len(workers) + 1)
+
+    replaced = False
+    for i, existing in enumerate(workers):
+        if existing["id"] == wid:
+            workers[i] = updated_entry
+            replaced = True
+            break
+    if not replaced:
+        workers.append(updated_entry)
+    save_cloud_workers(root_dir, workers)
+    return updated_entry
+
+
+def remove_cloud_worker(root_dir: Path, worker_id: str) -> List[Dict[str, Any]]:
+    """Remove a Cloud GPU worker by id."""
+    workers = [w for w in load_cloud_workers(root_dir) if w["id"] != worker_id]
+    return save_cloud_workers(root_dir, workers)
+
+
+def get_cloud_worker(root_dir: Path, worker_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Get a specific enabled worker by id, or the first enabled configured worker."""
+    workers = load_cloud_workers(root_dir)
+    if worker_id:
+        for w in workers:
+            if w["id"] == worker_id and w.get("url") and w.get("token"):
+                return w
+        return None
+    for w in workers:
+        if w.get("enabled", True) and w.get("url") and w.get("token"):
+            return w
+    return None
+
+
+def load_cloud_worker_config(root_dir: Path) -> Dict[str, str]:
+    """Backward-compatible helper returning the primary Cloud GPU worker {url, token}."""
+    w = get_cloud_worker(root_dir)
+    if w:
+        return {"url": w["url"], "token": w["token"]}
+    workers = load_cloud_workers(root_dir)
+    if workers:
+        return {"url": workers[0]["url"], "token": workers[0]["token"]}
+    return {"url": "", "token": ""}
 
 
 def save_cloud_worker_config(root_dir: Path, url: str, token: str) -> Dict[str, str]:
-    cfg_file = root_dir / "data" / "cloud_worker_config.json"
-    cfg_file.parent.mkdir(parents=True, exist_ok=True)
-    clean = {"url": url.strip().rstrip("/"), "token": token.strip()}
-    cfg_file.write_text(json.dumps(clean, indent=2), encoding="utf-8")
-    return clean
+    """Backward-compatible helper updating/creating the primary Cloud GPU worker."""
+    workers = load_cloud_workers(root_dir)
+    if workers:
+        workers[0]["url"] = url.strip().rstrip("/")
+        workers[0]["token"] = token.strip()
+        workers[0]["enabled"] = True
+        save_cloud_workers(root_dir, workers)
+        return {"url": workers[0]["url"], "token": workers[0]["token"]}
+    entry = upsert_cloud_worker(
+        root_dir,
+        {
+            "id": "cloud_1",
+            "name": "Colab Cloud GPU 1",
+            "provider": "colab",
+            "url": url,
+            "token": token,
+            "enabled": True,
+        },
+    )
+    return {"url": entry["url"], "token": entry["token"]}
 
 
 def fetch_cloud_worker_health(url: str, token: str, timeout: float = 5.0) -> Dict[str, Any]:
@@ -471,6 +626,102 @@ def fetch_cloud_worker_health(url: str, token: str, timeout: float = 5.0) -> Dic
         return {"connected": False, "configured": True, "error": str(exc)}
 
 
+def fetch_all_cloud_workers_health(
+    workers: List[Dict[str, Any]],
+    timeout: float = 4.0,
+) -> Dict[str, Any]:
+    """Check health/telemetry of all configured Cloud GPU workers in parallel."""
+    if not workers:
+        return {
+            "configured": False,
+            "connected": False,
+            "connected_count": 0,
+            "total_enabled": 0,
+            "busy_count": 0,
+            "ready_count": 0,
+            "workers": [],
+            "warnings": [],
+            "limit_alert": False,
+        }
+
+    def _probe(w: Dict[str, Any]) -> Dict[str, Any]:
+        if not w.get("enabled", True):
+            return {**w, "connected": False, "configured": bool(w.get("url")), "disabled": True}
+        h = fetch_cloud_worker_health(w.get("url", ""), w.get("token", ""), timeout=timeout)
+        return {**w, **h}
+
+    results: List[Dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(workers)))) as pool:
+        results = list(pool.map(_probe, workers))
+
+    enabled_workers = [r for r in results if r.get("enabled", True) and r.get("url")]
+    connected_workers = [r for r in enabled_workers if r.get("connected")]
+    busy_workers = [r for r in connected_workers if r.get("busy")]
+    ready_workers = [r for r in connected_workers if not r.get("busy")]
+
+    all_warnings: List[str] = []
+    for r in connected_workers:
+        for warn in r.get("warnings") or []:
+            all_warnings.append(f"[{r.get('name', r['id'])}] {warn}")
+
+    primary = connected_workers[0] if connected_workers else (enabled_workers[0] if enabled_workers else results[0])
+    return {
+        "configured": bool(enabled_workers),
+        "connected": len(connected_workers) > 0,
+        "connected_count": len(connected_workers),
+        "total_enabled": len(enabled_workers),
+        "busy_count": len(busy_workers),
+        "ready_count": len(ready_workers),
+        "workers": results,
+        "gpu_name": primary.get("gpu_name", "GPU") if connected_workers else None,
+        "busy": len(connected_workers) > 0 and len(ready_workers) == 0,
+        "warnings": all_warnings,
+        "limit_alert": any(bool(r.get("limit_alert")) for r in enabled_workers),
+        "error": primary.get("error") if not connected_workers else None,
+    }
+
+
+def _collect_local_render_env(root_dir: Path) -> Dict[str, str]:
+    """Collect local voice & video quality env vars so Cloud GPU matches Local GPU 100%."""
+    keys = (
+        "TTS_PROVIDER",
+        "STUDIO_DEFAULT_MALE_VOICE",
+        "STUDIO_DEFAULT_FEMALE_VOICE",
+        "STUDIO_PRO_WIDTH",
+        "STUDIO_PRO_HEIGHT",
+        "STUDIO_PRO_FPS",
+        "STUDIO_VIDEO_QUALITY",
+        "STUDIO_AUDIO_BITRATE",
+        "STUDIO_PANEL_LAYOUT",
+        "STUDIO_ENABLE_AMBIENT_AURA",
+        "STUDIO_ENABLE_SCENE_MICROFADE",
+        "STUDIO_MIN_SCENE_SEC",
+        "STUDIO_SCENE_BUFFER_SEC",
+        "STUDIO_VOICE_PAD_SEC",
+        "STUDIO_TARGET_LUFS",
+        "STUDIO_DEFAULT_BGM",
+        "STUDIO_ENABLE_SFX",
+        "STUDIO_SFX_VOLUME",
+    )
+    out: Dict[str, str] = {}
+    try:
+        from manhwa_studio.env_config import StudioEnvConfig
+
+        env_cfg = StudioEnvConfig.load(env_path=root_dir / ".env", reload_file=False)
+        mapping = env_cfg.to_env_Mapping()
+        for k in keys:
+            if k in mapping:
+                out[k] = str(mapping[k])
+    except Exception:
+        pass
+    for k in keys:
+        if os.environ.get(k):
+            out[k] = str(os.environ[k]).strip()
+    if out.get("TTS_PROVIDER", "").strip().lower() in ("", "auto"):
+        out["TTS_PROVIDER"] = "f5_hindi"
+    return out
+
+
 def execute_cloud_pro_render(
     root_dir: Path,
     series_slug: str,
@@ -478,14 +729,22 @@ def execute_cloud_pro_render(
     command_args: List[str],
     log_cb: Callable[[str], None],
     is_cancelled: Callable[[], bool],
+    worker_id: Optional[str] = None,
 ) -> int:
     """
-    Upload chapter artwork + script to Colab Cloud GPU Worker, stream live logs,
-    and download rendered videos + updated locked character registry back locally.
+    Upload chapter artwork + script to a Cloud GPU Worker, stream live logs,
+    and download rendered videos + updated locked character registry directly to local disk.
     Returns 0 on success, non-zero on failure.
     """
-    cfg = load_cloud_worker_config(root_dir)
-    url, token = cfg["url"], cfg["token"]
+    worker = get_cloud_worker(root_dir, worker_id=worker_id)
+    if not worker:
+        cfg = load_cloud_worker_config(root_dir)
+        url, token = cfg["url"], cfg["token"]
+        worker_label = "Cloud GPU"
+    else:
+        url, token = worker["url"], worker["token"]
+        worker_label = worker.get("name") or worker["id"]
+
     if not url or not token:
         log_cb("[CLOUD ERROR] Cloud GPU Worker URL or Token not configured. Set it in the Cloud GPU bar at the top of the dashboard.")
         return 1
@@ -505,11 +764,19 @@ def execute_cloud_pro_render(
     cold_open = "--no-cold-open" not in command_args
     outro = "--outro" in command_args
     burn_subs = "--burn-subtitles" in command_args
+    thumb_caps = "--thumbnail-captions" in command_args
+    thumb_scene = ""
+    if "--thumbnail-scene" in command_args:
+        try:
+            thumb_scene = str(command_args[command_args.index("--thumbnail-scene") + 1]).strip()
+        except Exception:
+            pass
     rebuild = "--rebuild-segments" in command_args
-    panel_layout = os.environ.get("STUDIO_PANEL_LAYOUT", "hybrid").strip() or "hybrid"
+    render_env = _collect_local_render_env(root_dir)
+    panel_layout = render_env.get("STUDIO_PANEL_LAYOUT", "hybrid").strip() or "hybrid"
 
-    # 1. Package chapter artwork + scripts + registry into memory zip
-    log_cb(f"[Cloud T4] Packaging {series_slug} Ch.{chapter} (artwork + scripts + locked voice registry)...")
+    # 1. Package chapter artwork + scripts + registry + voice/quality config into memory zip
+    log_cb(f"[{worker_label}] Packaging {series_slug} Ch.{chapter} (artwork + scripts + voice/quality settings)...")
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for sub in ("artwork", "scripts"):
@@ -525,9 +792,16 @@ def execute_cloud_pro_render(
         reg_file = root_dir / "configs" / "character_registry" / series_slug / "registry.json"
         if reg_file.exists():
             zf.write(reg_file, "registry.json")
+        gvd_file = root_dir / "configs" / "global_voice_defaults.yaml"
+        if gvd_file.exists():
+            zf.write(gvd_file, "global_voice_defaults.yaml")
+        sp_file = root_dir / "configs" / "series_profiles" / f"{series_slug}.yaml"
+        if sp_file.exists():
+            zf.write(sp_file, "series_profile.yaml")
+        zf.writestr("_cloud_render_env.json", json.dumps(render_env, indent=2))
 
     zip_bytes = buf.getvalue()
-    log_cb(f"[Cloud T4] Uploading {len(zip_bytes) / (1024 * 1024):.2f} MB to {url} ...")
+    log_cb(f"[{worker_label}] Uploading {len(zip_bytes) / (1024 * 1024):.2f} MB to {url} ...")
 
     req = urllib.request.Request(
         f"{url}/render-chapter",
@@ -541,6 +815,8 @@ def execute_cloud_pro_render(
             "X-Cold-Open": "1" if cold_open else "0",
             "X-Outro": "1" if outro else "0",
             "X-Burn-Subtitles": "1" if burn_subs else "0",
+            "X-Thumbnail-Captions": "1" if thumb_caps else "0",
+            "X-Thumbnail-Scene": thumb_scene,
             "X-Rebuild": "1" if rebuild else "0",
             "X-Panel-Layout": panel_layout,
         },
@@ -552,12 +828,12 @@ def execute_cloud_pro_render(
     except urllib.error.HTTPError as he:
         err_body = he.read().decode("utf-8", errors="ignore")
         if he.code in (502, 503, 530):
-            log_cb(f"[CLOUD LIMIT / DISCONNECTED] Colab runtime is offline (HTTP {he.code}). Check your Colab tab to reconnect or reset runtime.")
+            log_cb(f"[CLOUD LIMIT / DISCONNECTED] {worker_label} runtime is offline (HTTP {he.code}). Check your Cloud GPU tab to reconnect.")
         else:
-            log_cb(f"[CLOUD ERROR] Upload rejected (HTTP {he.code}): {err_body}")
+            log_cb(f"[CLOUD ERROR] Upload rejected by {worker_label} (HTTP {he.code}): {err_body}")
         return 1
     except Exception as exc:
-        log_cb(f"[CLOUD ERROR] Could not reach Cloud Worker: {exc}")
+        log_cb(f"[CLOUD ERROR] Could not reach {worker_label}: {exc}")
         return 1
 
     remote_job_id = start_data.get("job_id")
@@ -565,14 +841,14 @@ def execute_cloud_pro_render(
         log_cb(f"[CLOUD ERROR] Invalid worker response: {start_data}")
         return 1
 
-    log_cb(f"[Cloud T4] Job accepted on Colab GPU (remote id: {remote_job_id}). Streaming logs...")
+    log_cb(f"[{worker_label}] Job accepted on Cloud GPU (remote id: {remote_job_id}). Streaming logs...")
 
     # 2. Poll remote job status & stream new log lines
     seen_logs = 0
     consecutive_errors = 0
     while True:
         if is_cancelled():
-            log_cb("[Cloud T4] Cancelled locally.")
+            log_cb(f"[{worker_label}] Cancelled locally.")
             return 1
         time.sleep(3.0)
         try:
@@ -586,23 +862,23 @@ def execute_cloud_pro_render(
             consecutive_errors = 0
         except urllib.error.HTTPError as he:
             consecutive_errors += 1
-            if consecutive_errors >= 12:
+            if consecutive_errors >= 24:
                 log_cb(
-                    f"[CLOUD LIMIT / DISCONNECTED] Lost connection to Colab after {consecutive_errors} retries (HTTP {he.code}). "
-                    f"Colab T4 session likely timed out or hit compute/RAM limit — open Colab to reconnect/reset!"
+                    f"[CLOUD LIMIT / DISCONNECTED] Lost connection to {worker_label} after {consecutive_errors} retries (HTTP {he.code}). "
+                    f"Cloud session likely timed out or hit compute/RAM limit — open Cloud tab to reconnect!"
                 )
                 return 1
-            if consecutive_errors in (1, 4, 8):
-                log_cb(f"[Cloud T4] Transient tunnel hiccup (HTTP {he.code}) — waiting for cloudflared reconnect ({consecutive_errors}/12)...")
+            if consecutive_errors in (1, 6, 12, 18):
+                log_cb(f"[{worker_label}] Transient tunnel hiccup (HTTP {he.code}) — waiting for reconnect ({consecutive_errors}/24)...")
             time.sleep(2.0)
             continue
         except Exception as exc:
             consecutive_errors += 1
-            if consecutive_errors >= 12:
-                log_cb(f"[CLOUD LIMIT / DISCONNECTED] Polling failed {consecutive_errors}x ({exc}). Check Colab session.")
+            if consecutive_errors >= 24:
+                log_cb(f"[CLOUD LIMIT / DISCONNECTED] Polling {worker_label} failed {consecutive_errors}x ({exc}).")
                 return 1
-            if consecutive_errors in (1, 4, 8):
-                log_cb(f"[Cloud T4] Transient network hiccup ({exc}) — retrying ({consecutive_errors}/12)...")
+            if consecutive_errors in (1, 6, 12, 18):
+                log_cb(f"[{worker_label}] Transient network hiccup ({exc}) — retrying ({consecutive_errors}/24)...")
             time.sleep(2.0)
             continue
 
@@ -616,11 +892,11 @@ def execute_cloud_pro_render(
         if st == "succeeded":
             break
         if st == "failed":
-            log_cb(f"[Cloud T4] Remote render failed (code {status_data.get('return_code')}).")
+            log_cb(f"[{worker_label}] Remote render failed (code {status_data.get('return_code')}).")
             return 1
 
-    # 3. Stream-download rendered artifacts in 1 MB chunks to disk (prevents RAM bloat & read timeouts)
-    log_cb("[Cloud T4] Downloading finished video, thumbnail, YouTube kit & locked voices...")
+    # 3. Stream-download rendered artifacts in 1 MB chunks directly to local disk (no Google Drive copy)
+    log_cb(f"[{worker_label}] Downloading finished video, thumbnail, YouTube kit & locked voices to local machine...")
     dl_req = urllib.request.Request(
         f"{url}/job/{remote_job_id}/download",
         headers={"X-Cloud-Token": token},
@@ -630,12 +906,12 @@ def execute_cloud_pro_render(
     chap_dir.mkdir(parents=True, exist_ok=True)
     downloaded_bytes = 0
     try:
-        with urllib.request.urlopen(dl_req, timeout=120) as resp, open(tmp_dl, "wb") as out_f:
+        with urllib.request.urlopen(dl_req, timeout=180) as resp, open(tmp_dl, "wb") as out_f:
             total_bytes = int(resp.headers.get("Content-Length") or "0")
             last_log_mb = -50.0
             while True:
                 if is_cancelled():
-                    log_cb("[Cloud T4] Download cancelled locally.")
+                    log_cb(f"[{worker_label}] Download cancelled locally.")
                     return 1
                 chunk = resp.read(1024 * 1024)
                 if not chunk:
@@ -646,12 +922,12 @@ def execute_cloud_pro_render(
                 if cur_mb - last_log_mb >= 25.0:
                     if total_bytes > 0:
                         tot_mb = total_bytes / (1024 * 1024)
-                        log_cb(f"[Cloud T4] Downloading: {cur_mb:.1f} / {tot_mb:.1f} MB ({int(downloaded_bytes*100/total_bytes)}%)")
+                        log_cb(f"[{worker_label}] Downloading: {cur_mb:.1f} / {tot_mb:.1f} MB ({int(downloaded_bytes*100/total_bytes)}%)")
                     else:
-                        log_cb(f"[Cloud T4] Downloading: {cur_mb:.1f} MB...")
+                        log_cb(f"[{worker_label}] Downloading: {cur_mb:.1f} MB...")
                     last_log_mb = cur_mb
     except Exception as exc:
-        log_cb(f"[CLOUD ERROR] Download failed after {downloaded_bytes/(1024*1024):.1f} MB ({exc}). Check /content/drive/MyDrive/manhwa_exports/ for backup!")
+        log_cb(f"[CLOUD ERROR] Download from {worker_label} failed after {downloaded_bytes/(1024*1024):.1f} MB ({exc}).")
         if tmp_dl.exists():
             tmp_dl.unlink(missing_ok=True)
         return 1

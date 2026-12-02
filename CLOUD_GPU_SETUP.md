@@ -21,14 +21,29 @@ Also keep handy the specific chapter folder(s) from `assets\inbox\` that you wan
 
 ---
 
-## Step 2: Choose a Free Cloud GPU Platform (No Credit Card)
+## Step 2: Choose Cloud GPU Platforms (Single or Multi-Account Pool!)
 
-### Option A: Google Colab (Easiest — No Phone Verification)
-1. Upload `studio_cloud.zip` and your chapter folder (e.g., `ch057`) to **Google Drive** inside a folder named `manhwa_studio/`.
-2. Open [colab.research.google.com](https://colab.research.google.com) and create a **New Notebook**.
-3. Click **Runtime → Change runtime type → `T4 GPU` → Save**.
+You can connect **multiple Cloud GPUs from different accounts/providers at the same time** in the Dashboard's **Cloud GPU Pool** bar (1 chapter per GPU simultaneously, plus your Local GPU!).
 
-> **Colab limits:** Up to 12 hours per session, ~60–90 min idle timeout, and stops if you close the browser tab. Heavy daily usage may trigger a temporary GPU cooldown (24h+).
+### Option A: Google Colab (Free / Pro — Multiple Google Accounts)
+1. Open [colab.research.google.com](https://colab.research.google.com) in separate Chrome profiles/accounts and upload `notebooks/Manhwa_Story_Studio_Colab_T4.ipynb`.
+2. Click **Runtime → Change runtime type → `T4 GPU` (or `L4 GPU`) → Save**.
+3. Run Cells 1–3 (no Google Drive mount needed — finished videos download **directly to your local PC**).
+4. Copy each account's `https://xxxx.trycloudflare.com` URL into the Dashboard's **Cloud GPU Pool** (`+ Add / Save Worker`).
+
+> **Colab limits:** Up to 12 hours per session, ~60–90 min idle timeout on Free tier. Cell 3 includes a browser **Tab Keep-Alive** (Wake Lock + silent WebAudio) and `--no-autoupdate` on `cloudflared` to prevent tab sleep disconnects. *(Note: if Google shows an interactive human-verification prompt, you must click it manually in that browser tab.)*
+
+### Option B: Kaggle Notebooks (30 Hours/Week FREE — T4 x2 or P100, Zero Idle Clicks)
+1. Create a new Kaggle Notebook → **Settings → Accelerator: `GPU T4 x2` (or `GPU P100`)** and **Internet: `On`**.
+2. Run the same GitHub clone + `pip install -q f5-tts && pip install -q -e .` + `cloud_worker` + `cloudflared` commands.
+3. Add the resulting `trycloudflare.com` URL as another worker in your Dashboard!
+
+### Option C: Lightning AI Studios (Free Monthly GPU Credits + Persistent Disk)
+- Free T4/L4 credits every month, persistent environment (you only install `f5-tts` once!), and zero browser-tab idle disconnects.
+
+### Option D: RunPod / Vast.ai (Paid On-Demand — ~$0.10–$0.44/hr, Zero Timeouts)
+- Rent an **RTX 3090 / 4090 / L4 / A4000** with zero session limits or CAPTCHAs.
+- On **RunPod**, you can either use `cloudflared` OR expose port `8766` directly and use `https://<pod-id>-8766.proxy.runpod.net` as the Worker URL!
 
 
 ---
@@ -151,5 +166,5 @@ Your local Dashboard automatically monitors the Colab T4 every 25 seconds and tu
 - [ ] `studio_cloud.zip` includes `exports/demo_gemini_*.wav` (for your exact cloned voices).
 - [ ] `studio_cloud.zip` includes `configs/` and `config/` (for character registries & series voice profiles).
 - [ ] On Kaggle, Notebook Sharing is set to **Private** and **Internet** is **On**.
-- [ ] Always copy finished `.mp4` files to **Google Drive** (Colab) before closing the tab.
+- [ ] Always verify the `.mp4` finished downloading to your local `data/projects/.../exports/` folder (no Google Drive copy needed).
 
