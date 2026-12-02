@@ -20,9 +20,10 @@ logger = get_logger("manhwa_studio.ingestion.inspector")
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
 
-def natural_sort_key(path: Path) -> list[Any]:
-    """Sort key that handles numbers naturally (e.g. 'page_2' before 'page_10')."""
-    return [int(text) if text.isdigit() else text.lower() for text in re.split(r"(\d+)", path.stem)]
+def natural_sort_key(path: Path | str) -> list[Any]:
+    """Sort key that handles numbers naturally (e.g. 'page_2' before 'page_10') for Path or str."""
+    stem = path.stem if hasattr(path, "stem") else Path(str(path)).stem
+    return [int(text) if text.isdigit() else text.lower() for text in re.split(r"(\d+)", stem)]
 
 
 class ImageInspectionReport:

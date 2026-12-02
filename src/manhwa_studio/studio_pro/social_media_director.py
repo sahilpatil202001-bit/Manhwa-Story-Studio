@@ -427,12 +427,16 @@ class SocialMediaDirector:
                 cover_path = None
 
         # Reframe 1920x1080 -> 1080x1920:
-        # Background fills 1080x1920 with atmospheric blur; foreground scales center artwork to 1080 width
-        # so the vertical webtoon panel fills the phone screen cleanly!
+        # Downscale background before boxblur (36x fewer pixels) and upscale to 1080x1920;
+        # foreground scales center artwork to 1080 width so the vertical webtoon panel fills the phone screen cleanly!
+        fast_bg = (
+            "[vbg]scale=180:320:force_original_aspect_ratio=increase:flags=fast_bilinear,"
+            "crop=180:320,boxblur=6:2,eq=brightness=-0.18,scale=1080:1920:flags=bilinear[bg];"
+        )
         if cover_path and cover_path.exists():
             vf_complex = (
                 "[0:v]split=2[vbg][vfg];"
-                "[vbg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=25:5,eq=brightness=-0.18[bg];"
+                f"{fast_bg}"
                 "[vfg]crop=1080:1080:420:0,scale=1080:1440:force_original_aspect_ratio=increase,crop=1080:1440[fg];"
                 "[bg][fg]overlay=0:(H-h)/2[mainv];"
                 "[1:v]scale=1080:1920[cov];"
@@ -444,7 +448,7 @@ class SocialMediaDirector:
         else:
             vf_complex = (
                 "[0:v]split=2[vbg][vfg];"
-                "[vbg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=25:5,eq=brightness=-0.18[bg];"
+                f"{fast_bg}"
                 "[vfg]crop=1080:1080:420:0,scale=1080:1440:force_original_aspect_ratio=increase,crop=1080:1440[fg];"
                 "[bg][fg]overlay=0:(H-h)/2,"
                 f"fade=t=in:st=0:d=0.35,fade=t=out:st={max(1.0, dur_sec - 0.6):.2f}:d=0.6,format=yuv420p[outv];"
@@ -454,7 +458,7 @@ class SocialMediaDirector:
 
         from manhwa_studio.studio_pro.audio_director import AudioDirector
         ffmpeg_bin = AudioDirector._resolve_media_tool("ffmpeg")
-        v_enc_args = get_video_encoder_args(quality=19, cpu_preset="fast", nvenc_preset="p4")
+        v_enc_args = get_video_encoder_args(quality=19, cpu_preset="fast", nvenc_preset="p2")
         cmd = [
             ffmpeg_bin,
             "-y",

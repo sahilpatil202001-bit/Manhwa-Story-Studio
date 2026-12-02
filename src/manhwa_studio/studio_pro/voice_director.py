@@ -645,6 +645,22 @@ class VoiceDirector:
 
         return cls._F5_HINDI_MODEL
 
+    @classmethod
+    def release_f5_gpu_memory(cls) -> None:
+        """Unload F5-Hindi model and flush CUDA VRAM cache before launching multi-worker NVENC video rendering."""
+        if cls._F5_HINDI_MODEL is not None:
+            cls._F5_HINDI_MODEL = None
+        try:
+            import gc
+            import sys
+            gc.collect()
+            if "torch" in sys.modules:
+                torch_mod = sys.modules["torch"]
+                if torch_mod.cuda.is_available():
+                    torch_mod.cuda.empty_cache()
+        except Exception:
+            pass
+
     @staticmethod
     def _resolve_f5_ref_audio(
         voice_name: str,
@@ -728,7 +744,8 @@ class VoiceDirector:
         gender: str = "male",
         rate: str = "+2%",
         age_group: str = "young_adult",
-    ) -> None:
+        defer_mastering: bool = False,
+    ) -> Optional[Path]:
         """Synthesize natural Hindi speech locally using SPRINGLab/F5-Hindi-24KHz + FFmpeg mastering."""
         model = self._get_f5_hindi_model()
         ref_file, ref_text, age_speed = self._resolve_f5_ref_audio(voice_name, gender, age_group=age_group)
@@ -740,23 +757,27 @@ class VoiceDirector:
         eff_speed = max(0.92, round(age_speed * 0.96, 3)) if len(devanagari_text.split()) <= 3 else age_speed
         temp_wav = output_file.with_suffix(".f5_temp.wav")
         output_file.parent.mkdir(parents=True, exist_ok=True)
+        nfe_steps = max(12, min(32, int(os.environ.get("STUDIO_F5_NFE_STEP", "20") or 20)))
         model.infer(
             ref_file=str(ref_file),
             ref_text=ref_text,
             gen_text=devanagari_text,
             file_wave=str(temp_wav),
             speed=eff_speed,
-            nfe_step=32,
+            nfe_step=nfe_steps,
             cfg_strength=2.0,
             remove_silence=False,
             cross_fade_duration=0.15,
         )
+        if defer_mastering:
+            return temp_wav
         self._enhance_vocal_audio(temp_wav, output_file, rate="-8%")
         if temp_wav.exists():
             try:
                 temp_wav.unlink()
             except Exception:
                 pass
+        return None
 
     def _enhance_vocal_audio(self, raw_audio: Path, target_audio: Path, rate: str = "+0%") -> None:
         """
@@ -764,7 +785,8 @@ class VoiceDirector:
         - Smoothly tightens awkward >0.20s diffusion pauses down to a natural 0.09s breath (via stop_silence=0.09)
           so speech never halts word-by-word ('atak-atak ke') and never clips words
         - Warm 165Hz chest body, clean 290Hz de-mud, crisp 3.4kHz & 7.5kHz studio presence
-        - Gentle vocal compression for intimate, upfront Gemini-like storytelling clarity
+        - Gentle vocal compression + dynaudnorm for intimate, upfront Gemini-like storytelling clarity
+          without single-word loudnorm buffer crashes
         """
         atempo_filter = ""
         m = re.match(r"^([+-]?\d+)\s*%$", (rate or "+0%").strip())
@@ -786,7 +808,7 @@ class VoiceDirector:
             "acompressor=threshold=-18dB:ratio=2.4:attack=8:release=110:makeup=1.5,"
             "afade=t=in:st=0:d=0.015,"
             "apad=pad_dur=0.22,"
-            "loudnorm=I=-15:TP=-1.2:LRA=10"
+            "dynaudnorm=f=150:g=15:p=0.90:m=10.0"
         )
         cmd = [
             "ffmpeg", "-y",
@@ -799,8 +821,16 @@ class VoiceDirector:
         try:
             subprocess.run(cmd, capture_output=True, text=True, check=True)
         except Exception as exc:
-            logger.warning(f"Audio enhancement filter failed ({exc}), falling back to raw audio.")
-            shutil.copy(str(raw_audio), str(target_audio))
+            logger.warning(f"Audio enhancement filter failed ({exc}), encoding fallback MP3...")
+            try:
+                subprocess.run(
+                    ["ffmpeg", "-y", "-i", str(raw_audio), "-c:a", "libmp3lame", "-b:a", "192k", str(target_audio)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+            except Exception:
+                shutil.copy(str(raw_audio), str(target_audio))
 
     def _request_gemini_tts_pcm(
         self,
@@ -1876,21 +1906,45 @@ class VoiceDirector:
 
         # 2. Synthesize pending scenes via Local F5-Hindi-24KHz (if GPU/enabled) OR batched Gemini TTS
         if pending_items and use_f5_hindi:
+            from concurrent.futures import ThreadPoolExecutor
+
             logger.info(f"Synthesizing {len(pending_items)} pending scenes locally with SPRINGLab/F5-Hindi-24KHz...")
-            for p_idx, (sc, out_file, voice_cfg, voice_name) in enumerate(pending_items, start=1):
-                sc_gender = getattr(sc, "speaker_gender", None) or self.detect_scene_gender(sc)
-                reg_prof = registry.find_by_name(sc.speaker or "")
-                sc_age = reg_prof.age_group if reg_prof else "young_adult"
-                self._synthesize_with_f5_hindi(
-                    text=sc.narration_text or sc.subtitle_text or "",
-                    output_file=out_file,
-                    voice_name=voice_name,
-                    gender=sc_gender,
-                    rate=voice_cfg.rate or "+2%",
-                    age_group=sc_age,
-                )
-                if p_idx % 10 == 0 or p_idx == len(pending_items):
-                    logger.info(f"F5-Hindi progress: [{p_idx}/{len(pending_items)}] scenes -> {sc.speaker} ({voice_name})")
+            master_pool = ThreadPoolExecutor(max_workers=min(6, max(2, (os.cpu_count() or 4) // 2)))
+            master_futures = []
+
+            def _master_and_clean(wav_p: Path, mp3_p: Path) -> None:
+                try:
+                    self._enhance_vocal_audio(wav_p, mp3_p, rate="-8%")
+                finally:
+                    if wav_p.exists():
+                        try:
+                            wav_p.unlink()
+                        except Exception:
+                            pass
+
+            try:
+                for p_idx, (sc, out_file, voice_cfg, voice_name) in enumerate(pending_items, start=1):
+                    sc_gender = getattr(sc, "speaker_gender", None) or self.detect_scene_gender(sc)
+                    reg_prof = registry.find_by_name(sc.speaker or "")
+                    sc_age = reg_prof.age_group if reg_prof else "young_adult"
+                    temp_wav = self._synthesize_with_f5_hindi(
+                        text=sc.narration_text or sc.subtitle_text or "",
+                        output_file=out_file,
+                        voice_name=voice_name,
+                        gender=sc_gender,
+                        rate=voice_cfg.rate or "+2%",
+                        age_group=sc_age,
+                        defer_mastering=True,
+                    )
+                    if temp_wav and temp_wav.exists():
+                        master_futures.append(master_pool.submit(_master_and_clean, temp_wav, out_file))
+                    if p_idx % 10 == 0 or p_idx == len(pending_items):
+                        logger.info(f"F5-Hindi progress: [{p_idx}/{len(pending_items)}] scenes -> {sc.speaker} ({voice_name})")
+                for mf in master_futures:
+                    mf.result()
+            finally:
+                master_pool.shutdown(wait=True)
+                self.release_f5_gpu_memory()
         elif pending_items:
             max_batch_size = 36
             from collections import defaultdict
@@ -1940,11 +1994,16 @@ class VoiceDirector:
                         f"(comma-separated) or re-run when quota resets to resume from {first_id}."
                     )
 
-        # 3. Verify all scene audio files & compute exact durations (strictly no default voice or Gemini fallback in F5 mode)
-        for idx, (scene, out_file, voice_cfg, gemini_voice) in enumerate(scene_configs):
-            if out_file.exists() and out_file.stat().st_size > 500:
-                dur = self._get_audio_duration(out_file)
-            elif use_f5_hindi:
+        # 3. Verify all scene audio files & compute exact durations in parallel
+        from concurrent.futures import ThreadPoolExecutor
+
+        missing_indices = [
+            i for i, (_, out_file, _, _) in enumerate(scene_configs)
+            if not (out_file.exists() and out_file.stat().st_size > 500)
+        ]
+        for i in missing_indices:
+            scene, out_file, voice_cfg, gemini_voice = scene_configs[i]
+            if use_f5_hindi:
                 sc_gender = getattr(scene, "speaker_gender", None) or self.detect_scene_gender(scene)
                 reg_prof = registry.find_by_name(scene.speaker or "")
                 sc_age = reg_prof.age_group if reg_prof else "young_adult"
@@ -1956,10 +2015,18 @@ class VoiceDirector:
                     rate=voice_cfg.rate or "+2%",
                     age_group=sc_age,
                 )
-                dur = self._get_audio_duration(out_file)
             else:
-                dur = asyncio.run(self._synthesize_scene_async(scene, out_file, voice_cfg))
+                asyncio.run(self._synthesize_scene_async(scene, out_file, voice_cfg))
+        if missing_indices and use_f5_hindi:
+            self.release_f5_gpu_memory()
 
+        probe_workers = min(8, max(2, os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=probe_workers) as probe_pool:
+            probed_durations = list(
+                probe_pool.map(lambda cfg: self._get_audio_duration(cfg[1]), scene_configs)
+            )
+
+        for idx, ((scene, out_file, voice_cfg, gemini_voice), dur) in enumerate(zip(scene_configs, probed_durations)):
             # Update scene duration to fit voice seamlessly with a comfortable breathing buffer
             scene.actual_audio_path = str(out_file)
             scene.actual_audio_duration = dur

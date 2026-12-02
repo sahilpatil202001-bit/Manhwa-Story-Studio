@@ -1889,6 +1889,86 @@ def ig_upload_batch(
     console.print(table)
 
 
+@app.command(name="gemini-web-agent")
+def gemini_web_agent_cmd(
+    series: str = typer.Option(..., "--series", "-s", help="Series name or slug (e.g. 'Eleceed' or 'eleceed')"),
+    chapter: Optional[int] = typer.Option(None, "--chapter", "-c", help="Single chapter number to auto-import"),
+    chapter_start: Optional[int] = typer.Option(None, "--chapter-start", help="Start chapter number for batch auto-import"),
+    chapter_end: Optional[int] = typer.Option(None, "--chapter-end", help="End chapter number for batch auto-import"),
+    chapters_csv: Optional[str] = typer.Option(None, "--chapters", help="Comma-separated chapter numbers (e.g. '53,54,55')"),
+    cdp_port: int = typer.Option(9222, "--port", help="Chrome Remote Debugging (CDP) port"),
+    cdp_ports_csv: Optional[str] = typer.Option(None, "--ports", help="Comma-separated CDP ports for multi-account parallel mode (e.g. '9222,9223')"),
+    cooldown: Optional[int] = typer.Option(None, "--cooldown", help="Fixed seconds to wait between chapters (overrides min/max)"),
+    cooldown_min: float = typer.Option(10.0, "--cooldown-min", help="Minimum seconds to sleep between chapters (default 10s)"),
+    cooldown_max: float = typer.Option(15.0, "--cooldown-max", help="Maximum seconds to sleep between chapters (default 15s)"),
+    skip_existing: bool = typer.Option(False, "--skip-existing", help="Skip chapters that already have scene_manifest.json"),
+    timeout_sec: int = typer.Option(240, "--timeout", help="Max seconds to wait for Gemini Pro response per chapter"),
+) -> None:
+    """
+    Automated Gemini Pro Web Agent (0 API cost):
+    Prepares numbered panel sheets, uploads them + prompt to gemini.google.com in Chrome,
+    waits for the JSON screenplay, and imports scene_manifest.json chapter by chapter.
+    """
+    from manhwa_studio.story.gemini_web_agent import run_gemini_web_agent_for_chapters
+    from manhwa_studio.utils.paths import safe_slug
+
+    series_slug = safe_slug(series.replace("_", " ").strip())
+    chapters: List[int] = []
+    if chapters_csv:
+        chapters = [int(x.strip()) for x in chapters_csv.split(",") if x.strip().isdigit()]
+    elif chapter is not None:
+        chapters = [int(chapter)]
+    elif chapter_start is not None and chapter_end is not None:
+        chapters = list(range(int(chapter_start), int(chapter_end) + 1))
+    else:
+        console.print("[bold red]Specify --chapter, --chapters, or --chapter-start / --chapter-end.[/bold red]")
+        raise typer.Exit(1)
+
+    cdp_ports: Optional[List[int]] = None
+    if cdp_ports_csv:
+        parsed_ports = [int(x.strip()) for x in cdp_ports_csv.split(",") if x.strip().isdigit()]
+        if parsed_ports:
+            cdp_ports = parsed_ports
+
+    ports_display = ", ".join(str(p) for p in (cdp_ports or [cdp_port]))
+    cd_display = f"{cooldown}s" if cooldown is not None else f"{cooldown_min:.0f}–{cooldown_max:.0f}s"
+
+    console.print(
+        Panel.fit(
+            f"[bold cyan]Gemini Pro Web Auto-Agent[/bold cyan]\n"
+            f"• Series: [green]{series}[/green] ({series_slug})\n"
+            f"• Chapters: [yellow]{', '.join(str(c) for c in chapters)}[/yellow]\n"
+            f"• Chrome CDP Port(s): [magenta]{ports_display}[/magenta]\n"
+            f"• Cooldown: [cyan]{cd_display}[/cyan]",
+            title="Starting Automated Web Script Importer",
+        )
+    )
+
+    results = run_gemini_web_agent_for_chapters(
+        root_dir=Path.cwd().resolve(),
+        series_slug=series_slug,
+        series_name=series,
+        chapters=chapters,
+        cdp_port=cdp_port,
+        cdp_ports=cdp_ports,
+        cooldown_sec=cooldown,
+        cooldown_min=cooldown_min,
+        cooldown_max=cooldown_max,
+        skip_existing=skip_existing,
+        timeout_sec=timeout_sec,
+        log_fn=lambda msg: console.print(msg, highlight=False),
+    )
+
+    succeeded = [r for r in results if r.get("status") == "succeeded"]
+    failed = [r for r in results if r.get("status") == "failed"]
+    console.print(
+        f"\n[bold green]Gemini Web Auto-Agent Finished:[/bold green] "
+        f"{len(succeeded)} succeeded, {len(failed)} failed, {len(results) - len(succeeded) - len(failed)} skipped."
+    )
+    if failed and not succeeded:
+        raise typer.Exit(1)
+
+
 if __name__ == "__main__":
     app()
 

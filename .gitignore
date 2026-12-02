@@ -71,6 +71,7 @@ assets/audio/voice_demos/
 studio_cloud.zip
 *.ipynb_checkpoints/
 Untitled7.ipynb - Colab_files/
+manhwa_3d_movie/tools/blender/
 
 # IDEs & OS
 .vscode/

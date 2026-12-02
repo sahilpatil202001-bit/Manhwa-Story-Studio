@@ -104,13 +104,26 @@ class ProPipeline:
         output_video: Optional[Path] = None,
         burn_subtitles: bool = False,
         force_rebuild_segments: bool = False,
+        speed: float = 1.0,
     ) -> Path:
         """
         Execute Stage: Video Rendering with Camera FX (Screen shake, slow zoom, webtoon slide)
         and burnt-in animated kinetic subtitles.
+        When `speed != 1.0` and `burn_subtitles=False`, renders visual segments directly at the
+        target speed duration and applies `atempo` to `master_audio` during muxing—eliminating
+        the redundant full-video re-encode pass and cutting total frame count by `1 / speed`.
         """
         logger.info("--- Pro Stage: Camera FX & Video Rendering ---")
-        target_video = output_video or (self.pm.renders_dir / "final_video.mp4")
+        eff_speed = max(0.25, float(speed or 1.0))
+        direct_speed_render = (eff_speed != 1.0) and not burn_subtitles
+        render_speed = eff_speed if direct_speed_render else 1.0
+
+        if output_video is not None:
+            target_video = output_video
+        elif direct_speed_render:
+            target_video = self.pm.renders_dir / f"final_video_{eff_speed:g}x.mp4"
+        else:
+            target_video = self.pm.renders_dir / "final_video.mp4"
         target_video.parent.mkdir(parents=True, exist_ok=True)
 
         segments_dir = self.pm.renders_dir / "segments"
@@ -123,7 +136,7 @@ class ProPipeline:
         if panel_layout not in ("hybrid", "wide_zoom", "dual_panel", "classic"):
             panel_layout = "hybrid"
 
-        v_enc_args = get_video_encoder_args(quality=self.env_cfg.video_quality, cpu_preset="veryfast", nvenc_preset="p4")
+        v_enc_args = get_video_encoder_args(quality=self.env_cfg.video_quality, cpu_preset="veryfast", nvenc_preset="p2")
         enc_label = "GPU (h264_nvenc)" if is_nvenc_available() else "CPU (libx264)"
 
         from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -140,14 +153,15 @@ class ProPipeline:
         def _probe_seg_dur(seg_path: Path, fallback: float) -> float:
             return AudioDirector._probe_audio_duration(seg_path, fallback, stream_selector="v:0")
 
-        # Invalidate cached visual segments if layout, resolution, fps, panels, or scene durations changed
+        # Invalidate cached visual segments if layout, resolution, fps, speed, panels, or scene durations changed
         sig_payload = _json.dumps(
             {
-                "render_v": 2,
+                "render_v": 3,
                 "layout": panel_layout,
                 "fps": fps,
                 "tw": tw,
                 "th": th,
+                "speed": round(render_speed, 4),
                 "scenes": [
                     (sc.scene_id, sc.image_file, round(float(sc.actual_audio_duration or sc.duration), 4))
                     for sc in manifest.scenes
@@ -216,8 +230,9 @@ class ProPipeline:
 
         segment_paths: List[Path] = []
         render_jobs: List[Dict[str, object]] = []
+        speed_note = f", speed={render_speed:g}x direct" if direct_speed_render else ""
         logger.info(
-            f"Rendering {len(manifest.scenes)} visual segments ({tw}x{th}, layout={panel_layout}, workers={max_workers}) via {enc_label}..."
+            f"Rendering {len(manifest.scenes)} visual segments ({tw}x{th}, layout={panel_layout}, workers={max_workers}{speed_note}) via {enc_label}..."
         )
 
         prev_valid_panel = None
@@ -233,7 +248,7 @@ class ProPipeline:
         )
 
         for idx, scene in enumerate(manifest.scenes):
-            sc_audio_dur = float(scene.actual_audio_duration or scene.duration)
+            sc_audio_dur = float(scene.actual_audio_duration or scene.duration) / render_speed
             panel_info = prepared_panels[idx]
             if panel_info is None:
                 if prev_valid_panel is not None:
@@ -291,12 +306,12 @@ class ProPipeline:
                         r_p, r_sz, r_fc = prev_p, prev_size, prev_focus
 
                     fc_graph = self.camera_director.build_dual_panel_filter(
-                        scene, l_sz, l_fc, r_sz, r_fc, dur, active_side=active_side, fps=fps
+                        scene, l_sz, l_fc, r_sz, r_fc, dur, active_side=active_side, fps=fps, use_stream_loop=True
                     )
                     cmd = [
                         ffmpeg_bin, "-y",
-                        "-framerate", str(fps), "-loop", "1", "-i", str(l_p),
-                        "-framerate", str(fps), "-loop", "1", "-i", str(r_p),
+                        "-framerate", str(fps), "-i", str(l_p),
+                        "-framerate", str(fps), "-i", str(r_p),
                         "-threads", str(ffmpeg_threads),
                         "-frames:v", str(frame_count),
                         "-filter_complex", fc_graph,
@@ -306,8 +321,8 @@ class ProPipeline:
                     ]
                     fallback_cmd = [
                         ffmpeg_bin, "-y",
-                        "-framerate", str(fps), "-loop", "1", "-i", str(l_p),
-                        "-framerate", str(fps), "-loop", "1", "-i", str(r_p),
+                        "-framerate", str(fps), "-i", str(l_p),
+                        "-framerate", str(fps), "-i", str(r_p),
                         "-threads", str(ffmpeg_threads),
                         "-frames:v", str(frame_count),
                         "-filter_complex", fc_graph,
@@ -318,13 +333,13 @@ class ProPipeline:
                 else:
                     single_src = fallback_src if panel_layout == "classic" else clean_p
                     vf_filter = (
-                        self.camera_director.build_ffmpeg_filter(scene, dur, fps=fps)
+                        self.camera_director.build_ffmpeg_filter(scene, dur, fps=fps, use_stream_loop=True)
                         if panel_layout == "classic"
-                        else self.camera_director.build_wide_zoom_filter(scene, size, focus, dur, fps=fps)
+                        else self.camera_director.build_wide_zoom_filter(scene, size, focus, dur, fps=fps, use_stream_loop=True)
                     )
                     cmd = [
                         ffmpeg_bin, "-y",
-                        "-framerate", str(fps), "-loop", "1", "-i", str(single_src),
+                        "-framerate", str(fps), "-i", str(single_src),
                         "-threads", str(ffmpeg_threads),
                         "-frames:v", str(frame_count),
                         "-vf", vf_filter,
@@ -333,7 +348,7 @@ class ProPipeline:
                     ]
                     fallback_cmd = [
                         ffmpeg_bin, "-y",
-                        "-framerate", str(fps), "-loop", "1", "-i", str(single_src),
+                        "-framerate", str(fps), "-i", str(single_src),
                         "-threads", str(ffmpeg_threads),
                         "-frames:v", str(frame_count),
                         "-vf", vf_filter,
@@ -433,11 +448,25 @@ class ProPipeline:
                 subprocess.run(direct_mux, capture_output=True, check=True)
         else:
             logger.info(f"Muxing clean video and master soundtrack (clean artwork, no captions): {target_video.name}...")
+            audio_filter_args: List[str] = []
+            if direct_speed_render:
+                atempo_filters: List[str] = []
+                rem = render_speed
+                while rem > 2.0:
+                    atempo_filters.append("atempo=2.0")
+                    rem /= 2.0
+                while rem < 0.5:
+                    atempo_filters.append("atempo=0.5")
+                    rem /= 0.5
+                atempo_filters.append(f"atempo={round(rem, 6)}")
+                audio_filter_args = ["-af", ",".join(atempo_filters)]
+
             direct_mux = [
-                "ffmpeg", "-y",
+                ffmpeg_bin, "-y",
                 "-i", str(raw_video),
                 "-i", str(master_audio),
                 "-c:v", "copy",
+                *audio_filter_args,
                 "-c:a", "aac",
                 "-b:a", "192k",
                 "-shortest",
@@ -758,27 +787,37 @@ class ProPipeline:
             subtitles_file=subs,
             burn_subtitles=burn_subtitles,
             force_rebuild_segments=force_rebuild_segments,
+            speed=speed,
         )
         t_video_done = _time.time()
 
-        # Save gapless 1.0x chapter_body.mp4 BEFORE bookends so MarathonEngine can stitch chapters with zero gap
-        chapter_body_1x = self.pm.renders_dir / "chapter_body.mp4"
-        try:
-            shutil.copy2(base_vid, chapter_body_1x)
-        except Exception:
-            chapter_body_1x = base_vid
-
-        # Optional speed-up pass on the clean chapter body
-        if speed != 1.0:
-            final_vid = self.apply_speed(base_vid, speed)
+        direct_speed_used = (speed != 1.0) and not burn_subtitles
+        if direct_speed_used:
+            final_vid = base_vid
             chapter_body_speed = self.pm.renders_dir / f"chapter_body_{speed:g}x.mp4"
             try:
                 shutil.copy2(final_vid, chapter_body_speed)
             except Exception:
                 chapter_body_speed = final_vid
         else:
-            final_vid = base_vid
-            chapter_body_speed = chapter_body_1x
+            # Save gapless 1.0x chapter_body.mp4 BEFORE bookends so MarathonEngine can stitch chapters with zero gap
+            chapter_body_1x = self.pm.renders_dir / "chapter_body.mp4"
+            try:
+                shutil.copy2(base_vid, chapter_body_1x)
+            except Exception:
+                chapter_body_1x = base_vid
+
+            # Optional speed-up pass on the clean chapter body (only needed when subtitles were burnt in at 1x)
+            if speed != 1.0:
+                final_vid = self.apply_speed(base_vid, speed)
+                chapter_body_speed = self.pm.renders_dir / f"chapter_body_{speed:g}x.mp4"
+                try:
+                    shutil.copy2(final_vid, chapter_body_speed)
+                except Exception:
+                    chapter_body_speed = final_vid
+            else:
+                final_vid = base_vid
+                chapter_body_speed = chapter_body_1x
 
         # Generate Cold Open teaser (reusing already-voiced Gemini Puck climax audio)
         cold_open_clip: Optional[Path] = None

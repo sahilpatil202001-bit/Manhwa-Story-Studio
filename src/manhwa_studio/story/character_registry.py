@@ -755,3 +755,5 @@ class CharacterRegistry:
             )
         return "\n".join(lines)
 
+    resolve_character = resolve_or_confirm_character
+

@@ -78,25 +78,65 @@ function switchTab(tabId) {
   });
   if (tabId === "tab-env") {
     loadGeminiKeysList();
+  } else if (tabId === "tab-queue") {
+    pollQueueAndLogs(true);
   }
 }
 
-async function apiGet(url) {
-  const res = await fetch(url, { cache: "no-store" });
-  return await res.json();
+async function apiGet(url, timeoutMs = 12000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { cache: "no-store", signal: ctrl.signal });
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-async function apiPost(url, payload) {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  return await res.json();
+async function apiPost(url, payload, timeoutMs = 20000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: ctrl.signal,
+    });
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 let _refreshInFlight = false;
 let _lastStateSig = "";
+let _lastQueueSig = "";
+let _queuePollInFlight = false;
+let _logPollInFlight = false;
+
+function _queueSignature(q) {
+  const safeQ = q || {};
+  const jobs = (safeQ.jobs || []).map((j) => ({
+    job_id: j.job_id,
+    status: j.status,
+    pid: j.pid,
+    return_code: j.return_code,
+    lane: j.lane,
+    render_progress: j.render_progress || null,
+  }));
+  return JSON.stringify({
+    paused: !!safeQ.paused,
+    wait_for_external: !!safeQ.wait_for_external,
+    external_processes: (safeQ.external_processes || []).map((e) => ({
+      pid: e.pid,
+      subcommand: e.subcommand,
+      lane: e.lane,
+    })),
+    jobs,
+  });
+}
 
 async function refreshAll(manual = false) {
   if (_refreshInFlight) return;
@@ -104,9 +144,16 @@ async function refreshAll(manual = false) {
   _refreshInFlight = true;
   try {
     const data = await apiGet("/api/state");
-    const sig = JSON.stringify({ ...data, system: { ...(data.system || {}), timestamp: 0 } });
+    const sig = JSON.stringify({
+      ...data,
+      system: { ...(data.system || {}), timestamp: 0 },
+      queue: null,
+    });
+    const qSig = _queueSignature(data.queue);
     const changed = manual || sig !== _lastStateSig;
+    const queueChanged = manual || qSig !== _lastQueueSig;
     _lastStateSig = sig;
+    _lastQueueSig = qSig;
     appState = data;
     lastStatePollMs = Date.now();
     if (changed) {
@@ -115,10 +162,13 @@ async function refreshAll(manual = false) {
       renderMatrixTable();
       renderMarathonsTab();
       renderInstagramExports();
-      renderQueueTab();
       updateMarathonReadiness();
     }
-    if (activeJobLogId) {
+    if (changed || queueChanged) {
+      renderHeaderAndBanners();
+      renderQueueTab();
+    }
+    if (manual && activeJobLogId) {
       await pollActiveJobLogs(activeJobLogId);
     }
     if (manual) showToast("Workspace refreshed");
@@ -126,6 +176,39 @@ async function refreshAll(manual = false) {
     console.error("Failed to refresh dashboard state:", err);
   } finally {
     _refreshInFlight = false;
+  }
+}
+
+async function pollQueueAndLogs(force = false) {
+  if (document.hidden && !force) return;
+  const queueTabActive = document.getElementById("tab-queue")?.classList.contains("active");
+  const hasActiveJobs = (appState.queue?.jobs || []).some(
+    (j) => j.status === "running" || j.status === "queued"
+  );
+  if (!force && !queueTabActive && !hasActiveJobs) return;
+
+  if (!_queuePollInFlight) {
+    _queuePollInFlight = true;
+    try {
+      const q = await apiGet("/api/queue", 6000);
+      if (q && Array.isArray(q.jobs)) {
+        const qSig = _queueSignature(q);
+        appState.queue = q;
+        if (force || qSig !== _lastQueueSig) {
+          _lastQueueSig = qSig;
+          renderHeaderAndBanners();
+          renderQueueTab();
+        }
+      }
+    } catch (err) {
+      // ignore transient queue poll errors
+    } finally {
+      _queuePollInFlight = false;
+    }
+  }
+
+  if (activeJobLogId && (force || queueTabActive)) {
+    await pollActiveJobLogs(activeJobLogId);
   }
 }
 
@@ -2719,11 +2802,16 @@ function renderQueueTab() {
   document.getElementById("btn-pause-queue").textContent = q.paused ? "Resume Queue" : "Pause Queue";
 
   if (jobs.length === 0) {
+    activeJobLogId = null;
+    const titleEl = document.getElementById("console-job-title");
+    const box = document.getElementById("job-console-box");
+    if (titleEl) titleEl.textContent = "";
+    if (box) box.textContent = "Select a running or completed job on the left to inspect its live terminal output...";
     container.innerHTML = `<p style="color:var(--text-secondary); font-size:13px;">No jobs in the queue yet. Use the Matrix or Workflow Builder to add jobs.</p>`;
     return;
   }
 
-  if (!activeJobLogId && jobs.length > 0) {
+  if (!activeJobLogId || !jobs.some((j) => j.job_id === activeJobLogId)) {
     const running = jobs.find((j) => j.status === "running") || jobs[0];
     activeJobLogId = running.job_id;
   }
@@ -2784,19 +2872,34 @@ async function selectJobLogs(jobId) {
 }
 
 async function pollActiveJobLogs(jobId) {
+  if (!jobId || _logPollInFlight) return;
+  _logPollInFlight = true;
   try {
-    const info = await apiGet(`/api/job-logs?job_id=${encodeURIComponent(jobId)}`);
+    const info = await apiGet(`/api/job-logs?job_id=${encodeURIComponent(jobId)}`, 6000);
     if (info && info.logs) {
-      document.getElementById("console-job-title").textContent = `— ${info.title} (${info.status.toUpperCase()})`;
-      const box = document.getElementById("job-console-box");
-      const wasAtBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
-      box.textContent = info.logs.join("\n") || "Waiting for output...";
-      if (wasAtBottom) {
-        box.scrollTop = box.scrollHeight;
+      const titleText = `— ${info.title} (${info.status.toUpperCase()})`;
+      const titleEl = document.getElementById("console-job-title");
+      if (titleEl && titleEl.textContent !== titleText) {
+        titleEl.textContent = titleText;
       }
+      const box = document.getElementById("job-console-box");
+      if (box) {
+        const nextText = info.logs.join("\n") || "Waiting for output...";
+        if (box.textContent !== nextText) {
+          const wasAtBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+          box.textContent = nextText;
+          if (wasAtBottom) {
+            box.scrollTop = box.scrollHeight;
+          }
+        }
+      }
+    } else if (info && info.error && activeJobLogId === jobId) {
+      activeJobLogId = null;
     }
   } catch (err) {
     // ignore
+  } finally {
+    _logPollInFlight = false;
   }
 }
 
@@ -3270,6 +3373,7 @@ window.addEventListener("DOMContentLoaded", () => {
   loadYouTubeAuthStatus();
   loadInstagramAuthStatus();
   setInterval(() => refreshAll(false), 4000);
+  setInterval(() => pollQueueAndLogs(false), 1000);
   setInterval(tickLiveTimers, 1000);
 });
 

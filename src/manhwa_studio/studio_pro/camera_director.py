@@ -212,6 +212,11 @@ class CameraDirector:
             f"crop={bw}:{bh},boxblur=5:2,eq={eq_str}{aura_tint},scale={tw}:{th}:flags=bilinear[bg];"
         )
 
+    @staticmethod
+    def _loop_single_frame(fps: int) -> str:
+        """Clone a single pre-scaled/blurred frame across the video stream so FFmpeg computes static scaling/blurring only ONCE instead of per-frame."""
+        return f"loop=loop=-1:size=1:start=0,setpts=N/({fps}*TB)"
+
     def build_wide_zoom_filter(
         self,
         scene: SceneItem,
@@ -220,6 +225,7 @@ class CameraDirector:
         duration: float,
         fps: int = 30,
         viewport_ratio: float = 0.667,
+        use_stream_loop: bool = False,
     ) -> str:
         """
         Large zoomed-in single panel (~67% of 16:9 width) with emotion-driven
@@ -236,6 +242,7 @@ class CameraDirector:
         motion_preset = scene.motion_preset or "pan_down"
         aura_tint = self._ambient_aura_tint(scene, energy)
         fade_suffix = ",fade=t=in:st=0:d=0.09" if (env_cfg.enable_scene_microfade and dur >= 1.0) else ""
+        lp = f",{self._loop_single_frame(fps)}" if use_stream_loop else ""
 
         # Wide/landscape panels expand naturally; portrait panels fill ~67% width
         aspect = orig_w / max(1, orig_h)
@@ -259,7 +266,7 @@ class CameraDirector:
         shadow_w = min(tw, vp_w + 36)
         shadow_x = (tw - shadow_w) // 2
         panel_x = (tw - vp_w) // 2
-        shadow_chain = f"[bg]drawbox=x={shadow_x}:y=0:w={shadow_w}:h={th}:color=black@0.48:t=fill[bg_sh];"
+        shadow_chain = f"[bg]drawbox=x={shadow_x}:y=0:w={shadow_w}:h={th}:color=black@0.48:t=fill{lp}[bg_sh];"
 
         if energy == "impact":
             zoom_w = int(round(scaled_w * 1.08))
@@ -269,8 +276,8 @@ class CameraDirector:
             cx = max(0, (zoom_w - vp_w) // 2)
             cy = max(0, min(zoom_h - vp_h, int(focus_y_ratio * zoom_h) - vp_h // 2))
             fg_chain = (
-                f"[fg_in]scale={zoom_w}:{zoom_h}:flags=lanczos,"
-                f"crop={vp_w}:{vp_h}:{cx}:{cy}[fg];"
+                f"[fg_in]scale={zoom_w}:{zoom_h}:flags=bicubic,"
+                f"crop={vp_w}:{vp_h}:{cx}:{cy}{lp}[fg];"
             )
             overlay_expr = (
                 f"[bg_sh][fg]overlay='{panel_x} + 18*sin(36*PI*t)*exp(-3.5*t)':"
@@ -281,33 +288,33 @@ class CameraDirector:
             y_mid = (y0 + y1) // 2
             cx = max(0, (scaled_w - vp_w) // 2)
             fg_chain = (
-                f"[fg_in]scale={scaled_w}:{scaled_h}:flags=lanczos,"
-                f"crop={vp_w}:{vp_h}:{cx}:{y_mid},"
-                f"scale='max({vp_w},trunc(iw*(1+0.06*min(1,t/{dur:.3f}))/2)*2)':'max({vp_h},trunc(ih*(1+0.06*min(1,t/{dur:.3f}))/2)*2)':eval=frame,"
+                f"[fg_in]scale={scaled_w}:{scaled_h}:flags=bicubic,"
+                f"crop={vp_w}:{vp_h}:{cx}:{y_mid}{lp},"
+                f"scale='max({vp_w},trunc(iw*(1+0.06*min(1,t/{dur:.3f}))/2)*2)':'max({vp_h},trunc(ih*(1+0.06*min(1,t/{dur:.3f}))/2)*2)':eval=frame:flags=fast_bilinear,"
                 f"crop={vp_w}:{vp_h}:'(iw-{vp_w})/2':'(ih-{vp_h})/2'[fg];"
             )
-            overlay_expr = f"[bg_sh][fg]overlay={panel_x}:0:eval=frame,fps={fps}{fade_suffix}"
+            overlay_expr = f"[bg_sh][fg]overlay={panel_x}:0,fps={fps}{fade_suffix}"
         elif energy == "aftermath":
             y0, y1 = self._compute_vertical_pan_window(scaled_h, vp_h, focus_y_ratio, dur, direction="down")
             y_mid = (y0 + y1) // 2
             cx = max(0, (scaled_w - vp_w) // 2)
             fg_chain = (
-                f"[fg_in]scale={scaled_w}:{scaled_h}:flags=lanczos,"
-                f"crop={vp_w}:{vp_h}:{cx}:{y_mid},"
-                f"scale='max({vp_w},trunc(iw*(1.06-0.055*min(1,t/{dur:.3f}))/2)*2)':'max({vp_h},trunc(ih*(1.06-0.055*min(1,t/{dur:.3f}))/2)*2)':eval=frame,"
+                f"[fg_in]scale={scaled_w}:{scaled_h}:flags=bicubic,"
+                f"crop={vp_w}:{vp_h}:{cx}:{y_mid}{lp},"
+                f"scale='max({vp_w},trunc(iw*(1.06-0.055*min(1,t/{dur:.3f}))/2)*2)':'max({vp_h},trunc(ih*(1.06-0.055*min(1,t/{dur:.3f}))/2)*2)':eval=frame:flags=fast_bilinear,"
                 f"crop={vp_w}:{vp_h}:'(iw-{vp_w})/2':'(ih-{vp_h})/2'[fg];"
             )
-            overlay_expr = f"[bg_sh][fg]overlay={panel_x}:0:eval=frame,fps={fps}{fade_suffix}"
+            overlay_expr = f"[bg_sh][fg]overlay={panel_x}:0,fps={fps}{fade_suffix}"
         else:
             direction = "up" if motion_preset == "pan_up" else "down"
             y0, y1 = self._compute_vertical_pan_window(scaled_h, vp_h, focus_y_ratio, dur, direction=direction)
             cx = max(0, (scaled_w - vp_w) // 2)
             crop_y = f"'{y0}+({y1}-{y0})*t/{dur:.3f}'" if y0 != y1 else "0"
             fg_chain = (
-                f"[fg_in]scale={scaled_w}:{scaled_h}:flags=lanczos,"
+                f"[fg_in]scale={scaled_w}:{scaled_h}:flags=bicubic{lp},"
                 f"crop={vp_w}:{vp_h}:{cx}:{crop_y}[fg];"
             )
-            overlay_expr = f"[bg_sh][fg]overlay={panel_x}:0:eval=frame,fps={fps}{fade_suffix}"
+            overlay_expr = f"[bg_sh][fg]overlay={panel_x}:0,fps={fps}{fade_suffix}"
 
         return f"split[bg_in][fg_in];{bg_chain}{shadow_chain}{fg_chain}{overlay_expr}"
 
@@ -321,6 +328,7 @@ class CameraDirector:
         duration: float,
         active_side: str = "right",
         fps: int = 30,
+        use_stream_loop: bool = False,
     ) -> str:
         """
         Side-by-side 2-panel spread (~90% of 16:9 width).
@@ -335,6 +343,7 @@ class CameraDirector:
         motion_preset = scene.motion_preset or "pan_down"
         aura_tint = self._ambient_aura_tint(scene, energy)
         fade_suffix = ",fade=t=in:st=0:d=0.08" if (env_cfg.enable_scene_microfade and dur >= 1.0) else ""
+        lp = f",{self._loop_single_frame(fps)}" if use_stream_loop else ""
 
         # Proportional 2-card geometry (860x980 cards on 1920x1080)
         slot_w = int(round(tw * 0.448))
@@ -372,12 +381,12 @@ class CameraDirector:
             r_crop_y = f"'{ry0}+({ry1}-{ry0})*t/{dur:.3f}'" if ry0 != ry1 else "0"
 
             left_chain = (
-                f"[0:v]scale={lw}:{lh}:flags=lanczos,crop={slot_w}:{slot_h}:{l_cx}:{l_y},"
-                f"eq=brightness=-0.16:saturation=0.72[p_left];"
+                f"[0:v]scale={lw}:{lh}:flags=bicubic,crop={slot_w}:{slot_h}:{l_cx}:{l_y},"
+                f"eq=brightness=-0.16:saturation=0.72{lp}[p_left];"
             )
             right_chain = (
                 f"[1:v]split[bg_in][r_in];"
-                f"[r_in]scale={rw}:{rh}:flags=lanczos,crop={slot_w}:{slot_h}:{r_cx}:{r_crop_y}[p_right];"
+                f"[r_in]scale={rw}:{rh}:flags=bicubic{lp},crop={slot_w}:{slot_h}:{r_cx}:{r_crop_y}[p_right];"
             )
         else:
             ly0, ly1 = self._compute_vertical_pan_window(lh, slot_h, l_fy, dur, direction=direction)
@@ -387,11 +396,11 @@ class CameraDirector:
 
             left_chain = (
                 f"[0:v]split[bg_in][l_in];"
-                f"[l_in]scale={lw}:{lh}:flags=lanczos,crop={slot_w}:{slot_h}:{l_cx}:{l_crop_y}[p_left];"
+                f"[l_in]scale={lw}:{lh}:flags=bicubic{lp},crop={slot_w}:{slot_h}:{l_cx}:{l_crop_y}[p_left];"
             )
             right_chain = (
-                f"[1:v]scale={rw}:{rh}:flags=lanczos,crop={slot_w}:{slot_h}:{r_cx}:{r_y},"
-                f"eq=brightness=-0.16:saturation=0.72[p_right];"
+                f"[1:v]scale={rw}:{rh}:flags=bicubic,crop={slot_w}:{slot_h}:{r_cx}:{r_y},"
+                f"eq=brightness=-0.16:saturation=0.72{lp}[p_right];"
             )
 
         bg_chain = self._build_fast_bg_chain(tw, th, brightness=-0.16, aura_tint=aura_tint)
@@ -399,11 +408,11 @@ class CameraDirector:
         shadows = (
             f"[bg]drawbox=x={max(0, left_x-8)}:y={max(0, top_y-8)}:w={slot_w+16}:h={slot_h+16}:color=black@0.42:t=fill,"
             f"drawbox=x={max(0, right_x-8)}:y={max(0, top_y-8)}:w={slot_w+16}:h={slot_h+16}:color=black@0.42:t=fill,"
-            f"drawbox=x={max(0, active_x-4)}:y={max(0, top_y-4)}:w={slot_w+8}:h={slot_h+8}:color=0x38bdf8@0.92:t=fill[bg_sh];"
+            f"drawbox=x={max(0, active_x-4)}:y={max(0, top_y-4)}:w={slot_w+8}:h={slot_h+8}:color=0x38bdf8@0.92:t=fill{lp}[bg_sh];"
         )
         compose = (
             f"[bg_sh][p_left]overlay={left_x}:{top_y}[tmp];"
-            f"[tmp][p_right]overlay={right_x}:{top_y}:eval=frame,fps={fps}{fade_suffix}[v_out]"
+            f"[tmp][p_right]overlay={right_x}:{top_y},fps={fps}{fade_suffix}[v_out]"
         )
         return f"{left_chain}{right_chain}{bg_chain}{shadows}{compose}"
 
@@ -412,6 +421,7 @@ class CameraDirector:
         scene: SceneItem,
         duration: float,
         fps: int = 30,
+        use_stream_loop: bool = False,
     ) -> str:
         """
         Legacy classic single-panel FFmpeg video filtergraph (used when STUDIO_PANEL_LAYOUT=classic).
@@ -428,9 +438,12 @@ class CameraDirector:
         env_cfg = get_env_config()
         aura_tint = self._ambient_aura_tint(scene, energy)
         fade_suffix = ",fade=t=in:st=0:d=0.10" if (env_cfg.enable_scene_microfade and dur >= 1.2) else ""
+        lp = f",{self._loop_single_frame(fps)}" if use_stream_loop else ""
 
         bg_chain = self._build_fast_bg_chain(tw, th, brightness=-0.15, aura_tint=aura_tint)
-        fg_base = f"[fg_in]scale=w={tw}:h={th}:force_original_aspect_ratio=decrease[fg_base];"
+        if lp:
+            bg_chain = bg_chain.replace("[bg];", f"{lp}[bg];")
+        fg_base = f"[fg_in]scale=w={tw}:h={th}:force_original_aspect_ratio=decrease{lp}[fg_base];"
 
         if preset == "impact_shake":
             return (
@@ -444,7 +457,7 @@ class CameraDirector:
                 f"split[bg_in][fg_in];"
                 f"{bg_chain}"
                 f"{fg_base}"
-                f"[fg_base]scale='max(iw,trunc(iw*(1+0.045*min(1,t/{dur:.3f}))/2)*2)':'max(ih,trunc(ih*(1+0.045*min(1,t/{dur:.3f}))/2)*2)':eval=frame[fg];"
+                f"[fg_base]scale='max(iw,trunc(iw*(1+0.045*min(1,t/{dur:.3f}))/2)*2)':'max(ih,trunc(ih*(1+0.045*min(1,t/{dur:.3f}))/2)*2)':eval=frame:flags=fast_bilinear[fg];"
                 f"[bg][fg]overlay=(W-w)/2:(H-h)/2:eval=frame,fps={fps}{fade_suffix}"
             )
         elif preset in ["slow_zoom_out", "zoom_out"]:
@@ -452,7 +465,7 @@ class CameraDirector:
                 f"split[bg_in][fg_in];"
                 f"{bg_chain}"
                 f"{fg_base}"
-                f"[fg_base]scale='max(iw,trunc(iw*(1.045-0.04*min(1,t/{dur:.3f}))/2)*2)':'max(ih,trunc(ih*(1.045-0.04*min(1,t/{dur:.3f}))/2)*2)':eval=frame[fg];"
+                f"[fg_base]scale='max(iw,trunc(iw*(1.045-0.04*min(1,t/{dur:.3f}))/2)*2)':'max(ih,trunc(ih*(1.045-0.04*min(1,t/{dur:.3f}))/2)*2)':eval=frame:flags=fast_bilinear[fg];"
                 f"[bg][fg]overlay=(W-w)/2:(H-h)/2:eval=frame,fps={fps}{fade_suffix}"
             )
         elif preset == "pan_down":
@@ -505,15 +518,14 @@ class CameraDirector:
         if env_cfg.panel_layout != "classic":
             clean_p, size, focus = prepare_clean_panel(image_path, output_path.parent / "_clean_panels")
             render_input = clean_p
-            vf_filter = self.build_wide_zoom_filter(mock_scene, size, focus, duration, fps=fps)
+            vf_filter = self.build_wide_zoom_filter(mock_scene, size, focus, duration, fps=fps, use_stream_loop=True)
         else:
-            vf_filter = self.build_ffmpeg_filter(mock_scene, duration, fps=fps)
+            vf_filter = self.build_ffmpeg_filter(mock_scene, duration, fps=fps, use_stream_loop=True)
 
-        v_enc_args = get_video_encoder_args(quality=19, cpu_preset="veryfast", nvenc_preset="p4")
+        v_enc_args = get_video_encoder_args(quality=19, cpu_preset="veryfast", nvenc_preset="p2")
         cmd = [
             "ffmpeg", "-y",
             "-framerate", str(fps),
-            "-loop", "1",
             "-i", str(render_input),
             "-t", f"{duration:.2f}",
             "-vf", vf_filter,

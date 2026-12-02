@@ -1,0 +1,27 @@
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Character,Nirmala UI,46,&H00FFFFFF,&H0000FFFF,&H00121014,&H80000000,-1,0,0,0,100,100,0,0,1,3.2,1.5,2,110,110,36,1
+Style: Nano,Nirmala UI,46,&H00FFEE66,&H0000FFFF,&H00221805,&H80000000,-1,0,0,0,100,100,0,0,1,3.4,1.8,2,110,110,36,1
+Style: Narrator,Nirmala UI,44,&H00A8E6FF,&H0000FFFF,&H00101012,&H80000000,-1,-1,0,0,100,100,0,0,1,3.2,1.5,2,110,110,36,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+
+Dialogue: 0,0:00:00.04,0:00:02.31,Character,,0,0,0,,{\fad(120,120)}आह!
+Dialogue: 0,0:00:02.47,0:00:09.14,Character,,0,0,0,,{\fad(120,120)}मैं... मैं ज़िंदा हूँ? पर मुझे यकीन है कि मेरे पेट में...
+Dialogue: 0,0:00:09.30,0:00:18.60,Character,,0,0,0,,{\fad(120,120)}...उस तलवार से छेद कर दिया गया था...? क्या हुआ था...? मेरा पूरा शरीर पसीना-पसीना क्यों है?
+Dialogue: 0,0:00:18.76,0:00:21.03,Character,,0,0,0,,{\fad(120,120)}उफ़्फ़...!
+Dialogue: 0,0:00:21.19,0:00:27.69,Character,,0,0,0,,{\fad(120,120)}हं? ये क्या है? ये काले धब्बे क्या हैं?
+Dialogue: 0,0:00:27.85,0:00:37.32,Character,,0,0,0,,{\fad(120,120)}बहुत बुरी बदबू आ रही है... मेरा पूरा शरीर चिपचिपा है... क्या आप जाग गए, मालिक?
+Dialogue: 0,0:00:37.48,0:00:40.86,Character,,0,0,0,,{\fad(120,120)}कौन... तुम कौन हो?!
+Dialogue: 0,0:00:41.02,0:00:51.35,Character,,0,0,0,,{\fad(120,120)}आस-पास कोई नहीं है... ये क्या है... टेलीपैथी...? नहीं, ऐसा तो नहीं हो सकता।
+Dialogue: 0,0:00:51.51,0:01:02.30,Character,,0,0,0,,{\fad(120,120)}मैंने इसके बारे में पहले सुना है, पर ये कुछ अलग है... ऐसा लग रहा है जैसे ये सीधे मेरे दिमाग से आ रहा है...
+Dialogue: 0,0:01:02.46,0:01:06.13,Nano,,0,0,0,,{\fad(120,120)}[NANO] आप सही कह रहे हैं, मालिक।
+Dialogue: 0,0:01:06.29,0:01:09.74,Character,,0,0,0,,{\fad(120,120)}फिर से पूछ रहा हूँ, तुम कौन हो?!
