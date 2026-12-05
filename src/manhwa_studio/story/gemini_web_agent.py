@@ -345,6 +345,154 @@ def prepare_chapter_gemini_pack(
     }
 
 
+def _escape_inner_quotes_and_controls(txt: str) -> str:
+    """
+    Repair unescaped double quotes and literal control characters inside JSON strings
+    using a lightweight character state machine.
+    """
+    out: List[str] = []
+    in_string = False
+    escaped = False
+    n = len(txt)
+
+    def _next_non_ws(start: int) -> Tuple[str, int]:
+        j = start
+        while j < n and txt[j] in " \t\r\n":
+            j += 1
+        return (txt[j], j) if j < n else ("", n)
+
+    for i, ch in enumerate(txt):
+        if in_string:
+            if escaped:
+                out.append(ch)
+                escaped = False
+                continue
+            if ch == "\\":
+                out.append(ch)
+                escaped = True
+                continue
+            if ch == "\n":
+                out.append("\\n")
+                continue
+            if ch == "\r":
+                out.append("\\r")
+                continue
+            if ch == "\t":
+                out.append("\\t")
+                continue
+            if ch == '"':
+                nxt, nxt_idx = _next_non_ws(i + 1)
+                if nxt in ("", "}", "]", ":"):
+                    in_string = False
+                    out.append(ch)
+                elif nxt == '"' and "\n" in txt[i + 1 : nxt_idx]:
+                    if re.match(r'"[^"\n]+"\s*:', txt[nxt_idx:]):
+                        in_string = False
+                        out.append(ch)
+                    else:
+                        out.append('\\"')
+                elif nxt == ",":
+                    after_comma, _ = _next_non_ws(nxt_idx + 1)
+                    if after_comma in ("", '"', "}", "]", "{", "[", "-") or after_comma.isdigit() or after_comma in ("t", "f", "n"):
+                        in_string = False
+                        out.append(ch)
+                    else:
+                        out.append('\\"')
+                else:
+                    out.append('\\"')
+                continue
+            out.append(ch)
+        else:
+            if ch == '"':
+                in_string = True
+            out.append(ch)
+
+    return "".join(out)
+
+
+def _repair_and_parse_gemini_json(raw_text: str) -> Any:
+    """
+    Parse Gemini Web JSON output, repairing common LLM formatting glitches such as
+    unescaped inner quotes, missing commas between properties/objects, trailing commas,
+    or truncated trailing scenes.
+    """
+    try:
+        return _extract_json_payload(raw_text)
+    except Exception as first_exc:
+        txt = (raw_text or "").strip()
+        if not txt:
+            raise first_exc
+
+        # Strip markdown fences and leading/trailing prose
+        txt = re.sub(r"^```(?:json)?\s*", "", txt, flags=re.IGNORECASE)
+        txt = re.sub(r"\s*```\s*$", "", txt)
+        first_brace = txt.find("{")
+        first_bracket = txt.find("[")
+        starts = [idx for idx in (first_brace, first_bracket) if idx != -1]
+        if starts:
+            txt = txt[min(starts):]
+
+        repaired = _escape_inner_quotes_and_controls(txt)
+        repaired = re.sub(r",\s*([\]}])", r"\1", repaired)
+        repaired = re.sub(r"\}\s*\{", "}, {", repaired)
+        repaired = re.sub(r'(["\d\]\}elEL])\s*\n(\s*"[^"\n]+"\s*:)', r"\1,\n\2", repaired)
+
+        try:
+            return json.loads(repaired)
+        except Exception:
+            # Salvage complete scene objects if the tail of the JSON was truncated
+            m_scenes = re.search(r'"scenes"\s*:\s*\[', repaired)
+            if m_scenes:
+                salvaged: List[Dict[str, Any]] = []
+                i = m_scenes.end()
+                n = len(repaired)
+                depth = 0
+                obj_start = -1
+                in_str = False
+                esc = False
+                while i < n:
+                    c = repaired[i]
+                    if in_str:
+                        if esc:
+                            esc = False
+                        elif c == "\\":
+                            esc = True
+                        elif c == '"':
+                            in_str = False
+                    else:
+                        if c == '"':
+                            in_str = True
+                        elif c == "{":
+                            if depth == 0:
+                                obj_start = i
+                            depth += 1
+                        elif c == "}":
+                            if depth > 0:
+                                depth -= 1
+                                if depth == 0 and obj_start != -1:
+                                    chunk = repaired[obj_start : i + 1]
+                                    try:
+                                        obj = json.loads(chunk)
+                                        if isinstance(obj, dict):
+                                            salvaged.append(obj)
+                                    except Exception:
+                                        pass
+                                    obj_start = -1
+                        elif c == "]" and depth == 0:
+                            break
+                    i += 1
+                if salvaged:
+                    m_title = re.search(r'"title"\s*:\s*"((?:\\.|[^"\\])*)"', repaired)
+                    title = ""
+                    if m_title:
+                        try:
+                            title = json.loads(f'"{m_title.group(1)}"')
+                        except Exception:
+                            title = m_title.group(1)
+                    return {"title": title, "scenes": salvaged}
+            raise first_exc
+
+
 def import_chapter_gemini_json(
     root_dir: Path,
     series_slug: str,
@@ -357,7 +505,7 @@ def import_chapter_gemini_json(
     and save `scene_manifest.json` + `project.yaml`.
     """
     clean_series_name = re.sub(r"\s*\(\d+\s*ch\)\s*$", "", series_name, flags=re.IGNORECASE).strip()
-    parsed = _extract_json_payload(raw_json_text)
+    parsed = _repair_and_parse_gemini_json(raw_json_text)
     scenes_raw = parsed if isinstance(parsed, list) else (parsed.get("scenes", []) if isinstance(parsed, dict) else [])
     if not isinstance(scenes_raw, list) or not scenes_raw:
         raise ValueError("No 'scenes' array found in Gemini JSON response.")
@@ -623,7 +771,7 @@ def _enter_prompt_and_submit(page: Any, prompt: str, log_fn: Callable[[str], Non
 
     log_fn("Waiting for image upload to settle & clicking Send...")
     sent = False
-    for attempt in range(40):  # up to 20 seconds for image thumbnails to finish uploading
+    for attempt in range(90):  # up to 45 seconds for image thumbnails to finish uploading
         for s_sel in send_selectors:
             btn = page.locator(s_sel)
             if btn.count() > 0 and btn.first.is_visible():
@@ -641,13 +789,39 @@ def _enter_prompt_and_submit(page: Any, prompt: str, log_fn: Callable[[str], Non
         # Fallback: press Enter inside the editor
         editor.press("Enter")
 
+    # Verify submission actually started (editor cleared or generation started)
+    for _ in range(8):
+        time.sleep(0.75)
+        submitted_ok = page.evaluate(
+            """() => {
+                const ed = document.querySelector('rich-textarea div[contenteditable="true"], div.ql-editor[contenteditable="true"], div[role="textbox"][contenteditable="true"], div[contenteditable="true"], textarea');
+                const edText = ed ? ((ed.value !== undefined ? ed.value : ed.innerText) || '').trim() : '';
+                const stopBtns = Array.from(document.querySelectorAll('button[aria-label*="Stop" i], .stop-button')).filter(b => b.offsetParent !== null);
+                return edText.length < 20 || stopBtns.length > 0;
+            }"""
+        )
+        if submitted_ok:
+            break
+        # Retry clicking Send or pressing Enter if prompt is still sitting in editor
+        retried = False
+        for s_sel in send_selectors:
+            btn = page.locator(s_sel)
+            if btn.count() > 0 and btn.first.is_visible():
+                aria_disabled = btn.first.get_attribute("aria-disabled")
+                if not (btn.first.is_disabled() or aria_disabled == "true"):
+                    btn.first.click()
+                    retried = True
+                    break
+        if not retried:
+            editor.press("Enter")
+
     log_fn("Prompt & sheets submitted to Gemini Pro Web! Waiting for JSON screenplay response...")
 
 
 def _wait_for_gemini_json_response(
     page: Any,
     initial_response_count: int,
-    timeout_sec: int = 240,
+    timeout_sec: int = 360,
     log_fn: Callable[[str], None] = print,
 ) -> str:
     """
@@ -657,6 +831,7 @@ def _wait_for_gemini_json_response(
     t0 = time.time()
     last_text = ""
     stable_ticks = 0
+    next_log_at = 10
 
     while time.time() - t0 < timeout_sec:
         time.sleep(2.0)
@@ -696,14 +871,14 @@ def _wait_for_gemini_json_response(
         curr_text = (state.get("text") or "").strip()
         is_generating = bool(state.get("isGenerating"))
 
-        if curr_text and curr_text == last_text and not is_generating:
+        if curr_text == last_text and not is_generating:
             stable_ticks += 1
         else:
             stable_ticks = 0
             last_text = curr_text
 
         # Check if we have a complete valid JSON containing "scenes"
-        if curr_text and '"scenes"' in curr_text and (not is_generating or stable_ticks >= 2):
+        if curr_text and '"scenes"' in curr_text:
             try:
                 parsed = _extract_json_payload(curr_text)
                 scenes = parsed if isinstance(parsed, list) else (parsed.get("scenes") if isinstance(parsed, dict) else None)
@@ -711,12 +886,28 @@ def _wait_for_gemini_json_response(
                     log_fn(f"Received complete JSON screenplay with {len(scenes)} scenes ({int(time.time() - t0)}s)!")
                     return curr_text
             except Exception:
-                # If still streaming, wait more
-                pass
+                # If generation has completely stopped, try resilient JSON repair
+                if not is_generating and stable_ticks >= 2:
+                    try:
+                        parsed = _repair_and_parse_gemini_json(curr_text)
+                        scenes = parsed if isinstance(parsed, list) else (parsed.get("scenes") if isinstance(parsed, dict) else None)
+                        if isinstance(scenes, list) and len(scenes) > 0:
+                            log_fn(f"Received & repaired JSON screenplay with {len(scenes)} scenes ({int(time.time() - t0)}s)!")
+                            return curr_text
+                    except Exception:
+                        pass
+
+        # If Gemini completely stopped generating for 12s+ and response is unusable, fail fast so caller can retry
+        if not is_generating and stable_ticks >= 6 and int(time.time() - t0) >= 20:
+            if not curr_text:
+                raise ValueError("Gemini Pro Web stopped generating with 0 chars received (prompt may not have submitted or rate-limited).")
+            raise ValueError(f"Gemini Pro Web finished generating ({len(curr_text)} chars) but did not produce valid JSON scenes.")
 
         elapsed = int(time.time() - t0)
-        if elapsed % 10 == 0:
-            log_fn(f"  ...Gemini Pro is writing screenplay ({elapsed}s elapsed, {len(curr_text)} chars received)...")
+        if elapsed >= next_log_at:
+            mode_label = "thinking/writing" if is_generating else "waiting"
+            log_fn(f"  ...Gemini Pro is {mode_label} screenplay ({elapsed}s elapsed, {len(curr_text)} chars received)...")
+            next_log_at += 10
 
     # Final attempt after timeout
     if last_text and '"scenes"' in last_text:
@@ -834,30 +1025,54 @@ def _run_account_worker(
                 prompt = pack["prompt"]
                 log_fn(f"{acc_tag} Prepared {len(sheet_paths)} numbered sheet(s) ({pack['panel_count']} panels) in {pack['sheets_dir']}")
 
-                page.goto(GEMINI_APP_URL, wait_until="domcontentloaded", timeout=45000)
-                time.sleep(3.5)
+                max_attempts = 2
+                last_exc: Optional[Exception] = None
+                imp: Optional[Dict[str, Any]] = None
+                for attempt_idx in range(1, max_attempts + 1):
+                    try:
+                        if attempt_idx > 1:
+                            log_fn(f"{acc_tag} Retrying {clean_series_name} Ch.{ch} (attempt {attempt_idx}/{max_attempts})...")
+                            time.sleep(3.0)
 
-                init_resp_count = page.evaluate(
-                    """() => document.querySelectorAll('model-response, message-content, .model-response-text, .response-container, [data-message-author-role="model"]').length"""
-                )
+                        page.goto(GEMINI_APP_URL, wait_until="domcontentloaded", timeout=45000)
+                        time.sleep(3.5)
 
-                _upload_files_to_gemini_page(page, sheet_paths, lambda m: log_fn(f"{acc_tag} {m}"))
-                _enter_prompt_and_submit(page, prompt, lambda m: log_fn(f"{acc_tag} {m}"))
+                        init_resp_count = page.evaluate(
+                            """() => document.querySelectorAll('model-response, message-content, .model-response-text, .response-container, [data-message-author-role="model"]').length"""
+                        )
 
-                raw_json = _wait_for_gemini_json_response(
-                    page,
-                    initial_response_count=init_resp_count,
-                    timeout_sec=timeout_sec,
-                    log_fn=lambda m: log_fn(f"{acc_tag} {m}"),
-                )
+                        _upload_files_to_gemini_page(page, sheet_paths, lambda m: log_fn(f"{acc_tag} {m}"))
+                        _enter_prompt_and_submit(page, prompt, lambda m: log_fn(f"{acc_tag} {m}"))
 
-                imp = import_chapter_gemini_json(
-                    root_dir=root_dir,
-                    series_slug=series_slug,
-                    series_name=clean_series_name,
-                    chapter=ch,
-                    raw_json_text=raw_json,
-                )
+                        raw_json = _wait_for_gemini_json_response(
+                            page,
+                            initial_response_count=init_resp_count,
+                            timeout_sec=timeout_sec,
+                            log_fn=lambda m: log_fn(f"{acc_tag} {m}"),
+                        )
+
+                        imp = import_chapter_gemini_json(
+                            root_dir=root_dir,
+                            series_slug=series_slug,
+                            series_name=clean_series_name,
+                            chapter=ch,
+                            raw_json_text=raw_json,
+                        )
+                        if pack["panel_count"] >= 15 and imp["scene_count"] < 5:
+                            # Remove incomplete manifest before retrying
+                            manifest_file.unlink(missing_ok=True)
+                            raise ValueError(
+                                f"Incomplete screenplay: only {imp['scene_count']} scene(s) for {pack['panel_count']} panels."
+                            )
+                        break
+                    except Exception as attempt_exc:
+                        last_exc = attempt_exc
+                        if attempt_idx < max_attempts:
+                            log_fn(f"{acc_tag} Attempt {attempt_idx} failed for Ch.{ch}: {attempt_exc}")
+                        else:
+                            raise attempt_exc
+
+                assert imp is not None
                 log_fn(
                     f"{acc_tag} SUCCESS! Imported {imp['scene_count']} scenes for {clean_series_name} Ch.{ch} "
                     f"(\"{imp['title']}\") -> {imp['manifest_path']}"
@@ -902,7 +1117,7 @@ def run_gemini_web_agent_for_chapters(
     cooldown_min: float = 10.0,
     cooldown_max: float = 15.0,
     skip_existing: bool = False,
-    timeout_sec: int = 240,
+    timeout_sec: int = 360,
     log_fn: Callable[[str], None] = print,
 ) -> List[Dict[str, Any]]:
     """

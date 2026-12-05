@@ -1902,7 +1902,7 @@ def gemini_web_agent_cmd(
     cooldown_min: float = typer.Option(10.0, "--cooldown-min", help="Minimum seconds to sleep between chapters (default 10s)"),
     cooldown_max: float = typer.Option(15.0, "--cooldown-max", help="Maximum seconds to sleep between chapters (default 15s)"),
     skip_existing: bool = typer.Option(False, "--skip-existing", help="Skip chapters that already have scene_manifest.json"),
-    timeout_sec: int = typer.Option(240, "--timeout", help="Max seconds to wait for Gemini Pro response per chapter"),
+    timeout_sec: int = typer.Option(360, "--timeout", help="Max seconds to wait for Gemini Pro response per chapter"),
 ) -> None:
     """
     Automated Gemini Pro Web Agent (0 API cost):
@@ -1961,11 +1961,15 @@ def gemini_web_agent_cmd(
 
     succeeded = [r for r in results if r.get("status") == "succeeded"]
     failed = [r for r in results if r.get("status") == "failed"]
+    skipped = len(results) - len(succeeded) - len(failed)
+    summary_style = "bold green" if not failed else "bold yellow"
     console.print(
-        f"\n[bold green]Gemini Web Auto-Agent Finished:[/bold green] "
-        f"{len(succeeded)} succeeded, {len(failed)} failed, {len(results) - len(succeeded) - len(failed)} skipped."
+        f"\n[{summary_style}]Gemini Web Auto-Agent Finished:[/{summary_style}] "
+        f"{len(succeeded)} succeeded, {len(failed)} failed, {skipped} skipped."
     )
-    if failed and not succeeded:
+    if failed:
+        failed_list = ", ".join(f"Ch.{r.get('chapter')}" for r in failed)
+        console.print(f"[bold red]Failed chapters ({len(failed)}):[/bold red] {failed_list}")
         raise typer.Exit(1)
 
 

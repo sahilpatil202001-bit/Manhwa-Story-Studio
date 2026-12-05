@@ -648,7 +648,7 @@ function updateMarathonRangeHelper() {
   const speed = document.getElementById("ma-speed").value;
   const slug = series.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
 
-  if (end >= start && end - start <= 100) {
+  if (end >= start && end - start <= 2000) {
     const list = [];
     for (let i = start; i <= end; i++) list.push(i);
     document.getElementById("ma-chapters").value = list.join(",");
