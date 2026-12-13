@@ -756,7 +756,7 @@ class ProPipeline:
         include_thumbnail_captions: bool = False,
         thumbnail_scene_id: Optional[str] = None,
         thumbnail_panel: Optional[Path] = None,
-        enable_cold_open: bool = True,
+        enable_cold_open: bool = False,
         enable_outro: bool = False,
         export_short: bool = True,
         speed: float = 1.0,
@@ -769,7 +769,7 @@ class ProPipeline:
             include_thumbnail_captions: Add text badges to thumbnail.
             thumbnail_scene_id: Override scene for thumbnail artwork.
             thumbnail_panel: Override specific panel for thumbnail artwork.
-            enable_cold_open: Prepend a dramatic cold-open teaser clip (default: True).
+            enable_cold_open: Prepend a dramatic cold-open teaser clip (default: False).
             enable_outro: Append 'To Be Continued' (`to_be_continued_black.mp4`) at the end of this chapter (default: False so marathons only show it once at the very end).
             export_short: Auto-export a 45s 9:16 Vertical YouTube Short from the chapter climax (default: True).
             speed: Playback speed multiplier (e.g. 1.25 or 1.5).

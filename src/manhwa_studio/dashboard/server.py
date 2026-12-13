@@ -1042,15 +1042,21 @@ def make_handler_class(app_state: DashboardAppState):
                     roster_hint = reg.format_roster_for_prompt()
                     panel_names_csv = ", ".join(p.name for p in panels)
                     prompt = (
-                        f"You are a top viral Indian Hindi Manhwa Recap & Comic-Dub Screenwriter.\n"
+                        f"You are a top Indian Modern Hinglish Manhwa Storyteller, Analyst & Reviewer creating transformative commentary videos.\n"
                         f"Series: '{series_name}' — Chapter {ch} ({len(panels)} panels across {len(sheet_files)} attached numbered sheets).\n"
                         f"{roster_hint}\n\n"
-                        f"TASK: Read ALL {len(panels)} panels in exact sequential order ({panel_names_csv}) and write a gripping, fast-paced, natural Hindi/Hinglish screenplay (Devanagari Hindi with natural modern words like Master, Power, Attack, System written in Devanagari).\n"
+                        f"TASK: Read ALL {len(panels)} panels in exact sequential order ({panel_names_csv}) and write a gripping, transformative Modern Hinglish commentary screenplay that blends fast-paced storytelling with genuine personal analysis, reactions, and a chapter verdict.\n"
                         f"RULES:\n"
                         f"1. Output STRICTLY valid JSON (no commentary outside JSON) with keys: title, hindi_hook, scenes.\n"
-                        f"2. Each item in 'scenes' MUST have: suggested_panel (exact filename like 'panel_001.webp'), speaker (exact character name or 'Narrator'), speaker_gender ('male', 'female', or 'narrator'), scene_purpose ('hook', 'dialogue', 'action', 'reveal', 'climax', 'cliffhanger'), hindi_text (1-2 punchy spoken Hindi sentences — NO repeated lines, NO robotic filler), motion_preset ('pan_down', 'pan_up', 'slow_zoom_in', 'slow_zoom_out').\n"
-                        f"3. Cover EVERY panel cleanly in order from {panels[0].name} to {panels[-1].name}.\n"
-                        f"4. Return ONLY the JSON object:\n"
+                        f"2. NATURAL MODERN HINGLISH (STRICTLY NO PURE / SHUDDH / TEXTBOOK HINDI): Write like a real, modern Indian storyteller speaking everyday conversational Hindi mixed naturally with common English words — NEVER force-translate English words into heavy pure Hindi!\n"
+                        f"   - Keep common modern English words as-is (written in Devanagari phonetics for smooth Indian voiceover, e.g., पावर, अटैक, डिफेंस, लेवल, सिस्टम, मास्टर, बॉस, प्लान, सीक्रेट, डेंजर, फाइट, ट्रेनिंग, स्किल, टीम, रैंक, मिशन, टारगेट, रिएक्शन, कंट्रोल, टाइमिंग, शॉक, टेंशन, एनर्जी, स्पीड, सीन, ट्विस्ट, प्रेडिक्शन, रिस्क, स्मार्ट, स्ट्रॉन्ग, वीक, अपग्रेड, सिचुएशन, डिसीज़न, प्रॉब्लम, सॉल्यूशन, मिस्टीरियस, माइंड रीड).\n"
+                        f"   - STRICTLY AVOID pure/bookish/Sanskritized Hindi words like 'प्रहार', 'अवलोकन', 'कदाचित', 'प्रतीक्षा', 'भविष्यवाणी', 'रहस्यमयी', 'विनाशकारी', 'षड्यंत्र', 'चमत्कारी', 'आंतरिक ऊर्जा', 'युद्ध कौशल', 'संरक्षण', 'प्रशिक्षण', 'चौंकाने वाला', 'मंजर', 'सन्नाटा', 'मन पढ़ लिया' — use natural modern equivalents ('अटैक', 'इंतज़ार', 'प्रेडिक्शन', 'मिस्टीरियस', 'प्लान', 'मैजिकल', 'एनर्जी', 'फाइट स्किल', 'डिफेंस', 'ट्रेनिंग', 'शॉकिंग', 'सीन', 'माइंड रीड कर लिया').\n"
+                        f"   - Keep the tone modern, energetic, and classy (no cheap/tapori slang like 'अबे', 'बे', 'बवाल', 'कांड', 'फाड़ू').\n"
+                        f"   - GOOD STYLE EXAMPLES: 'लॉयड ने पूरी सिचुएशन को सेकंड्स में कंट्रोल कर लिया — उसका यह स्मार्ट प्लान देखकर सामने वाला भी टोटली शॉक हो गया!' / 'इस मिस्टीरियस बॉस का लेवल बिल्कुल अलग है, एक ही अटैक में पूरी टीम का डिफेंस टूट गया!'\n"
+                        f"3. Each item in 'scenes' MUST have: suggested_panel (exact filename like 'panel_001.webp'), speaker (exact character name or 'Narrator'), speaker_gender ('male', 'female', or 'narrator'), scene_purpose ('hook', 'dialogue', 'action', 'reveal', 'commentary', 'climax', 'cliffhanger', 'verdict'), hindi_text (1-2 punchy spoken Modern Hinglish sentences — NO repeated lines, NO robotic filler), motion_preset ('pan_down', 'pan_up', 'slow_zoom_in', 'slow_zoom_out').\n"
+                        f"4. TRANSFORMATIVE COMMENTARY (REQUIRED): Do NOT just translate speech bubbles verbatim. Summarize and explain events in your own engaging narrator voice, and weave in at least 3-4 'commentary' / 'verdict' beats where the Narrator gives sharp analysis (e.g., why a character's move was genius or risky, power-level comparison, hidden foreshadowing, and a final 1-sentence chapter rating/prediction at the end).\n"
+                        f"5. Cover EVERY panel cleanly in order from {panels[0].name} to {panels[-1].name}.\n"
+                        f"6. Return ONLY the JSON object:\n"
                         f'{{"title": "...", "hindi_hook": "...", "scenes": [{{"suggested_panel": "{panels[0].name}", "speaker": "Narrator", "speaker_gender": "narrator", "scene_purpose": "hook", "hindi_text": "...", "motion_preset": "slow_zoom_in"}}]}}'
                     )
                     self._send_json({
