@@ -415,7 +415,7 @@ class AudioDirector:
         sfx_vol = max(0.05, min(1.0, env_cfg.sfx_volume))
         if sfx_events:
             sfx_filter_parts = [
-                "[0:a]highpass=f=75,acompressor=threshold=-18dB:ratio=2.2:attack=12:release=160,volume=1.18,asplit=2[vox][sc]",
+                "[0:a]highpass=f=70,volume=1.10,asplit=2[vox][sc]",
                 f"[1:a]aloop=loop=-1:size=2e+09,lowpass=f=3800,{bgm_vol_filter}[bgm_raw]",
                 "[bgm_raw][sc]sidechaincompress=threshold=0.025:ratio=6:attack=25:release=350[bgm]",
             ]
@@ -435,7 +435,7 @@ class AudioDirector:
             logger.info(f"Injecting {len(sfx_events)} combat/aura SFX cues at volume={sfx_vol:.2f}")
         else:
             filter_complex = (
-                "[0:a]highpass=f=75,acompressor=threshold=-18dB:ratio=2.2:attack=12:release=160,volume=1.18,asplit=2[vox][sc];"
+                "[0:a]highpass=f=70,volume=1.10,asplit=2[vox][sc];"
                 f"[1:a]aloop=loop=-1:size=2e+09,lowpass=f=3800,{bgm_vol_filter}[bgm_raw];"
                 "[bgm_raw][sc]sidechaincompress=threshold=0.025:ratio=6:attack=25:release=350[bgm];"
                 "[vox][bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[outa]"

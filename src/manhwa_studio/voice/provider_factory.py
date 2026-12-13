@@ -184,6 +184,9 @@ class ElevenLabsTTSProvider(BaseTTSProvider):
         speech_rate: str = "+0%",
         pitch: str = "+0Hz",
         timeout_seconds: int = 45,
+        stability: float = 0.42,
+        similarity_boost: float = 0.85,
+        style: float = 0.30,
     ) -> float:
         import json
         import os
@@ -206,9 +209,9 @@ class ElevenLabsTTSProvider(BaseTTSProvider):
             "text": text,
             "model_id": "eleven_multilingual_v2",
             "voice_settings": {
-                "stability": 0.45,
-                "similarity_boost": 0.85,
-                "style": 0.25,
+                "stability": max(0.20, min(0.85, float(stability))),
+                "similarity_boost": max(0.50, min(1.0, float(similarity_boost))),
+                "style": max(0.0, min(0.85, float(style))),
                 "use_speaker_boost": True,
             },
         }

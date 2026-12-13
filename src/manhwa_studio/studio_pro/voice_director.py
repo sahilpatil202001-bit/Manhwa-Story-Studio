@@ -11,8 +11,9 @@ import os
 import re
 import shutil
 import subprocess
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import edge_tts
 from manhwa_studio.logging_config import get_logger
@@ -20,6 +21,105 @@ from manhwa_studio.schemas import SceneManifest, SceneItem
 from manhwa_studio.studio_pro.series_manager import SeriesProfile, VoiceSetting
 
 logger = get_logger("manhwa_studio.pro.voice")
+
+
+@dataclass
+class SceneProsodyPlan:
+    """Resolved human delivery plan for a single scene (tone, speed, pauses, emphasis, EQ)."""
+    tone: str = "conversational"
+    f5_speed: float = 0.96
+    f5_cfg: float = 2.0
+    atempo_pct: int = -3
+    pause_after_ms: int = 190
+    stop_duration_sec: float = 0.34
+    stop_silence_sec: float = 0.16
+    gain_db: float = 0.0
+    eq_low_freq: int = 165
+    eq_low_gain: float = 1.2
+    eq_presence_freq: int = 3300
+    eq_presence_gain: float = 1.8
+    eq_air_gain: float = 0.8
+    el_stability: float = 0.42
+    el_style: float = 0.30
+    gemini_direction: str = "Natural, engaging Indian storyteller voice with organic pacing"
+    emphasis_words: List[str] = field(default_factory=list)
+
+
+# Tone profiles tuned so every scene feels acted by a human narrator, not read by a flat AI.
+_TONE_PROFILES: Dict[str, Dict[str, Any]] = {
+    "conversational": {
+        "f5_speed": 0.96, "f5_cfg": 1.95, "atempo_pct": -3,
+        "pause_after_ms": 190, "stop_duration_sec": 0.35, "stop_silence_sec": 0.16,
+        "gain_db": 0.0, "eq_low_freq": 165, "eq_low_gain": 1.2,
+        "eq_presence_freq": 3300, "eq_presence_gain": 1.8, "eq_air_gain": 0.8,
+        "el_stability": 0.44, "el_style": 0.28,
+        "gemini_direction": "Warm, natural, conversational Indian storyteller talking directly to a friend",
+    },
+    "intense": {
+        "f5_speed": 1.02, "f5_cfg": 2.35, "atempo_pct": 2,
+        "pause_after_ms": 105, "stop_duration_sec": 0.26, "stop_silence_sec": 0.11,
+        "gain_db": 1.0, "eq_low_freq": 175, "eq_low_gain": 1.5,
+        "eq_presence_freq": 3200, "eq_presence_gain": 2.5, "eq_air_gain": 1.2,
+        "el_stability": 0.32, "el_style": 0.48,
+        "gemini_direction": "Fast, high-energy, punchy action commentary with sharp emphasis on impact words",
+    },
+    "suspense": {
+        "f5_speed": 0.90, "f5_cfg": 1.85, "atempo_pct": -6,
+        "pause_after_ms": 360, "stop_duration_sec": 0.48, "stop_silence_sec": 0.26,
+        "gain_db": -0.8, "eq_low_freq": 145, "eq_low_gain": 1.8,
+        "eq_presence_freq": 3000, "eq_presence_gain": 1.2, "eq_air_gain": 0.3,
+        "el_stability": 0.50, "el_style": 0.35,
+        "gemini_direction": "Tense, hushed, suspenseful storytelling with deliberate pauses before reveals",
+    },
+    "cold": {
+        "f5_speed": 0.92, "f5_cfg": 2.20, "atempo_pct": -5,
+        "pause_after_ms": 280, "stop_duration_sec": 0.42, "stop_silence_sec": 0.22,
+        "gain_db": 0.2, "eq_low_freq": 135, "eq_low_gain": 2.1,
+        "eq_presence_freq": 3100, "eq_presence_gain": 1.9, "eq_air_gain": 0.6,
+        "el_stability": 0.56, "el_style": 0.24,
+        "gemini_direction": "Calm, ruthless, razor-sharp cold delivery with controlled pauses",
+    },
+    "shocked": {
+        "f5_speed": 1.03, "f5_cfg": 2.40, "atempo_pct": 2,
+        "pause_after_ms": 230, "stop_duration_sec": 0.30, "stop_silence_sec": 0.14,
+        "gain_db": 0.8, "eq_low_freq": 180, "eq_low_gain": 1.0,
+        "eq_presence_freq": 3500, "eq_presence_gain": 2.4, "eq_air_gain": 1.3,
+        "el_stability": 0.30, "el_style": 0.52,
+        "gemini_direction": "Stunned, urgent, wide-eyed disbelief with rising pitch on key words",
+    },
+    "emotional": {
+        "f5_speed": 0.96, "f5_cfg": 2.35, "atempo_pct": -1,
+        "pause_after_ms": 270, "stop_duration_sec": 0.40, "stop_silence_sec": 0.20,
+        "gain_db": 0.2, "eq_low_freq": 200, "eq_low_gain": 1.6,
+        "eq_presence_freq": 3400, "eq_presence_gain": 2.1, "eq_air_gain": 1.3,
+        "el_stability": 0.34, "el_style": 0.50,
+        "gemini_direction": "Warm, heartfelt, deeply expressive delivery with natural emotional inflection and human breaths",
+    },
+    "playful": {
+        "f5_speed": 0.99, "f5_cfg": 2.05, "atempo_pct": 0,
+        "pause_after_ms": 165, "stop_duration_sec": 0.32, "stop_silence_sec": 0.14,
+        "gain_db": 0.3, "eq_low_freq": 175, "eq_low_gain": 1.0,
+        "eq_presence_freq": 3500, "eq_presence_gain": 2.0, "eq_air_gain": 1.1,
+        "el_stability": 0.35, "el_style": 0.45,
+        "gemini_direction": "Lively, witty, slightly amused storytelling tone with upbeat timing",
+    },
+    "epic": {
+        "f5_speed": 0.93, "f5_cfg": 2.25, "atempo_pct": -4,
+        "pause_after_ms": 380, "stop_duration_sec": 0.44, "stop_silence_sec": 0.24,
+        "gain_db": 0.8, "eq_low_freq": 140, "eq_low_gain": 2.2,
+        "eq_presence_freq": 3200, "eq_presence_gain": 2.3, "eq_air_gain": 1.0,
+        "el_stability": 0.40, "el_style": 0.46,
+        "gemini_direction": "Dramatic, cinematic, goosebump-inducing storytelling delivery with weighty pauses",
+    },
+    "whisper": {
+        "f5_speed": 0.89, "f5_cfg": 1.70, "atempo_pct": -7,
+        "pause_after_ms": 340, "stop_duration_sec": 0.48, "stop_silence_sec": 0.26,
+        "gain_db": -1.5, "eq_low_freq": 150, "eq_low_gain": 1.8,
+        "eq_presence_freq": 2800, "eq_presence_gain": 0.8, "eq_air_gain": 0.2,
+        "el_stability": 0.48, "el_style": 0.32,
+        "gemini_direction": "Close-mic, low, intimate hushed whisper building quiet tension",
+    },
+}
 
 
 class VoiceDirector:
@@ -235,10 +335,15 @@ class VoiceDirector:
         return self.profile.archetype_voices.get("hero_male", self.profile.narrator_voice)
 
     @staticmethod
-    def humanize_text_for_natural_speech(text: str) -> str:
+    def humanize_text_for_natural_speech(
+        text: str,
+        preserve_pauses: bool = True,
+        emphasis_words: Optional[List[str]] = None,
+    ) -> str:
         """
         Prepare Hindi / Hinglish text so Neural & LLM TTS models speak with natural
-        human breathing pauses, classy anime-dub prosody, and zero tapori/chappri slang.
+        human breathing pauses, emphasis beats, classy storytelling prosody, and zero
+        robotic AI artifacts or tapori slang.
         """
         import re
 
@@ -248,20 +353,36 @@ class VoiceDirector:
 
         # Remove stray markdown formatting or brackets that confuse TTS prosody
         clean = re.sub(r"[\*\_`#~]+", "", clean)
-        clean = re.sub(r"\s*—\s*|\s*--\s*", ", ", clean)
-        clean = re.sub(r"\.{3,}", ", ", clean)
+        if preserve_pauses:
+            # Normalize dramatic pauses into clean tokens ('...' and ' — ') so prosody splitter can act on them
+            clean = re.sub(r"\s*—\s*|\s*--\s*", " — ", clean)
+            clean = re.sub(r"\.{3,}|…+", "... ", clean)
+        else:
+            clean = re.sub(r"\s*—\s*|\s*--\s*", ", ", clean)
+            clean = re.sub(r"\.{3,}|…+", ", ", clean)
         clean = re.sub(r"!{2,}", "!", clean)
         clean = re.sub(r"\?{2,}", "?", clean)
+
+        # Strip robotic literal laugh/groan strings that TTS pronounces awkwardly syllable-by-syllable
+        robotic_vocalizations = [
+            (r"^(?:हे\s*){2,}!*\s*", ""),
+            (r"^(?:हा\s*){2,}!*\s*", ""),
+            (r"^(?:हम्म+|हम्+)\s*[,!।.]*\s*", ""),
+            (r"^(?:आह+|उह+|उफ़्फ़+|ओह+)\s*[!,]+\s*", ""),
+            (r"\b(?:हेहेहे+|हाहाहा+|हीहीही+)\b[!,.]*\s*", ""),
+        ]
+        for pat, rep in robotic_vocalizations:
+            clean = re.sub(pat, rep, clean, flags=re.IGNORECASE)
 
         # Strip/replace tapori / chappri / street slang so characters sound classy and dignified
         slang_replacements = [
             (r"अबे चुप कर बे!?", "चुप रहो!"),
             (r"अबे ओए!?", "सुनो!"),
-            (r"\bअबे\b\s*,?", ""),
-            (r"\s+\bबे\s*!", "!"),
+            (r"(?:^|(?<=\s))अबे(?=$|\s|[,!।?.])\s*,?", ""),
+            (r"\s+बे\s*!", "!"),
             (r"ओह\s+शिट!?", "अरे नहीं!"),
             (r"ओ\s+शिट!?", "अरे नहीं!"),
-            (r"\bशिट\b!?", "अरे नहीं!"),
+            (r"(?:^|(?<=\s))शिट(?=$|\s|[,!।?.])!?", "अरे नहीं!"),
             (r"Shit\s*यार\s*,?\s*", "अरे नहीं, "),
             (r"\bShit\b\s*,?\s*", "अरे नहीं, "),
             (r"कौन सा\s+non-?sense\s+बक रहा है", "कैसी बेकार की बातें कर रहा है"),
@@ -283,17 +404,217 @@ class VoiceDirector:
             (r"फालतू बकवास", "बेकार की बातें"),
             (r"दिमाग घूम गया", "होश उड़ गए"),
             (r"\s+यार\s*([,!।?])", r"\1"),
-            (r"\bयार\s*,?\s*", ""),
+            (r"(?:^|(?<=\s))यार(?:\s*,\s*|\s+)(?=\S)", ""),
         ]
         for pat, rep in slang_replacements:
             clean = re.sub(pat, rep, clean, flags=re.IGNORECASE)
 
         # Add natural micro-breath commas after common conversational Hindi/Hinglish openers
-        for opener in ("सुनो", "देखो", "लेकिन", "असल में", "सच में", "तभी"):
-            clean = re.sub(rf"\b({opener})\s+(?![,!\?।])", r"\1, ", clean)
+        for opener in ("सुनो", "देखो", "लेकिन", "असल में", "सच में", "तभी", "पर एक सेकंड", "सोचो ज़रा", "अब ध्यान से देखो"):
+            clean = re.sub(rf"\b({opener})\s+(?![,!\?।—.])", r"\1, ", clean)
+
+        # Subtle prosodic emphasis: insert a light micro-breath before a target emphasis word
+        # when it appears mid-clause (skipping tight determiner+noun pairs like 'एक ठंडी' or 'इस पावर').
+        if emphasis_words:
+            no_break_prev = (
+                "एक", "इस", "उस", "ये", "वो", "वह", "यह", "अपनी", "अपना", "अपने",
+                "मेरी", "मेरा", "मेरे", "तेरी", "तेरा", "तेरे", "उसकी", "उसका", "उसके",
+                "बहुत", "काफी", "बिल्कुल", "एकदम", "सिर्फ", "पूरी", "पूरा", "पूरे", "सबसे",
+            )
+            for ew in emphasis_words[:2]:
+                w = (ew or "").strip()
+                if len(w) >= 3 and w in clean:
+                    def _emph_repl(m: re.Match) -> str:
+                        prev_w = m.group(1)
+                        if prev_w in no_break_prev:
+                            return m.group(0)
+                        return f"{prev_w}, {m.group(2)}"
+
+                    clean = re.sub(
+                        rf"([^\s,।!?—.]+)\s+({re.escape(w)})(?=\s|[।!?,.]|$)",
+                        _emph_repl,
+                        clean,
+                        count=1,
+                    )
 
         clean = re.sub(r"\s+", " ", clean).strip(" ,")
         return clean or "..."
+
+    def plan_scene_prosody(
+        self,
+        scene: SceneItem,
+        voice_setting: Optional[VoiceSetting] = None,
+    ) -> SceneProsodyPlan:
+        """
+        Infer and build a human-like SceneProsodyPlan (tone, speed, pauses, emphasis, EQ)
+        from explicit scene metadata, speaker tags, scene purpose, and textual cues.
+        Works seamlessly for both new prosody-tagged manifests and legacy manifests.
+        """
+        text = (getattr(scene, "narration_text", "") or getattr(scene, "subtitle_text", "") or "").strip()
+        speaker = (getattr(scene, "speaker", "") or "Narrator").lower()
+        purpose = (getattr(scene, "scene_purpose", "") or "").lower()
+        explicit_tone = (getattr(scene, "delivery_tone", None) or "").strip().lower()
+
+        # 1. Resolve delivery tone
+        tone = explicit_tone if explicit_tone in _TONE_PROFILES else ""
+        if not tone:
+            # Check speaker situational tags first
+            if any(k in speaker for k in ("shocked", "panicked", "scared")):
+                tone = "shocked"
+            elif any(k in speaker for k in ("angry", "enraged", "fierce", "warning", "emergency", "combat")):
+                tone = "intense"
+            elif any(k in speaker for k in ("cold", "ruthless", "dragon", "villain")):
+                tone = "cold"
+            elif any(k in speaker for k in ("wounded", "pain", "sad", "romantic", "respectful")):
+                tone = "emotional"
+            elif any(k in speaker for k in ("cute", "teasing", "playful")):
+                tone = "playful"
+            # Then check scene purpose
+            elif purpose in ("action", "conflict"):
+                tone = "intense"
+            elif purpose in ("climax", "hook"):
+                tone = "epic"
+            elif purpose in ("reveal", "cliffhanger", "turning_point"):
+                tone = "suspense"
+            elif purpose in ("commentary", "verdict"):
+                tone = "conversational"
+            # Finally infer from text punctuation & keywords
+            elif any(w in text for w in ("खून", "हमला", "अटैक", "धमाका", "भागो", "बचाओ", "खत्म", "चीर", "वॉर्निंग")):
+                tone = "intense"
+            elif any(w in text for w in ("असली सच", "सीक्रेट", "ट्विस्ट", "खामोश", "अंधेरा", "साया", "पीछे")) or "..." in text:
+                tone = "suspense"
+            elif any(w in text for w in ("दर्द", "आंसू", "आँसू", "मां", "भरोसा", "प्यार", "याद", "दुख")):
+                tone = "emotional"
+            elif "?!" in text or "क्या?!" in text or "असम्भव" in text or "इम्पॉसिबल" in text:
+                tone = "shocked"
+            elif any(w in text for w in ("कीड़े", "मौत", "अंत", "बदला", "कमज़ोर")):
+                tone = "cold"
+            else:
+                tone = "conversational"
+
+        prof = _TONE_PROFILES.get(tone, _TONE_PROFILES["conversational"])
+        f5_speed = float(prof["f5_speed"])
+        f5_cfg = float(prof["f5_cfg"])
+        atempo_pct = int(prof["atempo_pct"])
+        pause_after_ms = int(prof["pause_after_ms"])
+
+        # 2. Blend explicit scene speech_speed if provided (0.82 .. 1.18)
+        explicit_speed = getattr(scene, "speech_speed", None)
+        if explicit_speed is not None:
+            try:
+                sp_val = max(0.82, min(1.18, float(explicit_speed)))
+                # Apply half in native F5 diffusion speed and half in gentle atempo so voice stays organic
+                delta = sp_val - 1.0
+                f5_speed = max(0.86, min(1.06, round(0.96 + delta * 0.55, 3)))
+                atempo_pct = max(-10, min(8, int(round(-2 + delta * 45))))
+            except Exception:
+                pass
+        elif voice_setting and getattr(voice_setting, "rate", None):
+            m_rate = re.match(r"^([+-]?\d+)\s*%$", str(voice_setting.rate).strip())
+            if m_rate:
+                # Blend character rate subtly with tone rate instead of overriding it completely
+                char_pct = int(m_rate.group(1))
+                atempo_pct = max(-10, min(8, int(round((atempo_pct * 0.65) + (char_pct * 0.35)))))
+
+        # 3. Respect explicit pause_after_ms or adjust slightly for short punchy lines / questions
+        explicit_pause = getattr(scene, "pause_after_ms", None)
+        if explicit_pause is not None:
+            try:
+                pause_after_ms = max(60, min(750, int(explicit_pause)))
+            except Exception:
+                pass
+        else:
+            if text.endswith("?"):
+                pause_after_ms = min(420, pause_after_ms + 70)
+            elif len(text.split()) <= 5 and purpose in ("reveal", "hook", "cliffhanger"):
+                pause_after_ms = min(440, pause_after_ms + 90)
+
+        emphasis_words = list(getattr(scene, "emphasis_words", None) or [])
+        if emphasis_words:
+            # Slightly sharper guidance for emphasized lines
+            f5_cfg = min(2.50, round(f5_cfg + 0.12, 2))
+
+        # Female voices in F5-Hindi naturally pace slightly slower than male voices;
+        # avoid FFmpeg atempo on female voices (WSOLA time-stretch adds metallic artifacts on high formants)
+        # and handle female speed natively in F5-TTS instead.
+        sc_gender = (getattr(scene, "speaker_gender", None) or "").strip().lower()
+        is_female_scene = sc_gender == "female" or any(
+            k in speaker for k in ("lady", "girl", "woman", "female", "sister", "queen", "princess", "mun", "iseol", "alicia")
+        )
+        if is_female_scene:
+            atempo_pct = 0
+            # Velvet de-essed female EQ: warm 210Hz body, cut 4.4kHz vocoder harshness, gentle natural air
+            eq_low_freq = 210
+            eq_low_gain = 1.6
+            eq_presence_freq = 4400
+            eq_presence_gain = -2.2
+            eq_air_gain = 0.2
+        else:
+            eq_low_freq = int(prof["eq_low_freq"])
+            eq_low_gain = float(prof["eq_low_gain"])
+            eq_presence_freq = int(prof["eq_presence_freq"])
+            eq_presence_gain = float(prof["eq_presence_gain"])
+            eq_air_gain = float(prof["eq_air_gain"])
+
+        return SceneProsodyPlan(
+            tone=tone,
+            f5_speed=f5_speed,
+            f5_cfg=f5_cfg,
+            atempo_pct=atempo_pct,
+            pause_after_ms=pause_after_ms,
+            stop_duration_sec=float(prof["stop_duration_sec"]),
+            stop_silence_sec=float(prof["stop_silence_sec"]),
+            gain_db=float(prof["gain_db"]),
+            eq_low_freq=eq_low_freq,
+            eq_low_gain=eq_low_gain,
+            eq_presence_freq=eq_presence_freq,
+            eq_presence_gain=eq_presence_gain,
+            eq_air_gain=eq_air_gain,
+            el_stability=float(prof["el_stability"]),
+            el_style=float(prof["el_style"]),
+            gemini_direction=str(prof["gemini_direction"]),
+            emphasis_words=emphasis_words,
+        )
+
+    @staticmethod
+    def _split_dramatic_clauses(text: str) -> List[Tuple[str, int]]:
+        """
+        Split a spoken line at intentional dramatic pause markers ('...', '—', '[pause]')
+        into (clause_text, pause_ms_after_clause) pairs.
+        Only splits when both sides have >= 2 words so short interjections aren't fragmented.
+        """
+        clean = (text or "").strip()
+        if not clean:
+            return [("...", 0)]
+
+        # Tokenize on explicit dramatic pause delimiters
+        parts = re.split(r"(\s*\.\.\.\s*|\s*…\s*|\s+—\s+|\s*\[pause\]\s*)", clean, flags=re.IGNORECASE)
+        if len(parts) <= 1:
+            return [(clean, 0)]
+
+        clauses: List[Tuple[str, int]] = []
+        buf = ""
+        for idx in range(0, len(parts), 2):
+            seg = (parts[idx] or "").strip()
+            delim = parts[idx + 1] if (idx + 1) < len(parts) else ""
+            if not seg:
+                continue
+            candidate = f"{buf} {seg}".strip() if buf else seg
+            # Check remaining text word count so we don't leave a tiny 1-word orphan tail
+            rem_text = " ".join(p.strip() for p in parts[idx + 2 :: 2] if p and p.strip())
+            if delim and len(candidate.split()) >= 2 and len(rem_text.split()) >= 2:
+                pause_ms = 290 if ("..." in delim or "…" in delim or "pause" in delim.lower()) else 180
+                clauses.append((candidate, pause_ms))
+                buf = ""
+            else:
+                # Re-attach as gentle comma if too short to split cleanly
+                if delim and rem_text:
+                    buf = f"{candidate},"
+                else:
+                    buf = candidate
+        if buf:
+            clauses.append((buf, 0))
+        return clauses or [(clean, 0)]
 
     @staticmethod
     def devanagari_to_roman_hinglish(text: str) -> str:
@@ -666,14 +987,37 @@ class VoiceDirector:
         voice_name: str,
         gender: str = "male",
         age_group: str = "young_adult",
+        tone: Optional[str] = None,
     ) -> Tuple[Path, str, float]:
         """
-        Select an age- and gender-matched reference WAV clip, transcript, and F5 speed
+        Select an age-, gender-, and tone-matched reference WAV clip, transcript, and F5 speed
         for F5-Hindi zero-shot voice cloning.
+        Supports optional custom per-tone reference clips at:
+          exports/voice_refs/story_{voice}_{tone}.wav (+ optional .txt transcript).
         """
+        custom_ref_audio = os.environ.get("F5_REF_AUDIO", "").strip()
+        custom_ref_text = os.environ.get("F5_REF_TEXT", "").strip()
+        if custom_ref_audio and custom_ref_text:
+            custom_ref_path = Path(custom_ref_audio)
+            if custom_ref_path.exists():
+                return custom_ref_path, custom_ref_text, 0.96
+
         v = (voice_name or "Puck").replace("gemini:", "").strip().lower()
         g = (gender or "male").strip().lower()
         age = (age_group or "young_adult").strip().lower()
+        t_key = (tone or "").strip().lower()
+
+        # Optional tone-specific reference clip override (preserves same speaker voice with matched emotion)
+        if t_key:
+            tone_wav = Path(f"exports/voice_refs/story_{v}_{t_key}.wav")
+            if tone_wav.exists():
+                tone_txt_file = tone_wav.with_suffix(".txt")
+                tone_txt = (
+                    tone_txt_file.read_text(encoding="utf-8").strip()
+                    if tone_txt_file.exists()
+                    else "तो दोस्तों, अब कहानी में वो जबरदस्त मोड़ आने वाला है, जिसे देखकर सबके होश उड़ जाएंगे!"
+                )
+                return tone_wav, tone_txt, 0.96
 
         default_ref_text = "तुमने बहुत बड़ी गलती कर दी, अब तुम्हारा अंत निश्चित है।"
         young_female_ref_text = "चिंता मत करो बेबी, अब इस दुनिया पर सिर्फ हमारी हुकूमत होगी!"
@@ -685,20 +1029,32 @@ class VoiceDirector:
         story_leda_text = "अरे सुनो तो सही! इतना सीरियस होने की ज़रूरत नहीं है, अभी तो सबसे मज़ेदार हिस्सा बाकी है!"
 
         if g == "female" or v in ("kore", "aoede", "leda", "zephyr", "callirrhoe", "autonoe"):
-            if age in ("child", "teen") or v in ("leda", "zephyr"):
-                spd = 0.98 if age in ("child", "teen") else 0.96
-                for yf_p, yf_txt in (
-                    (Path("exports/voice_refs/story_leda.wav"), story_leda_text),
-                    (Path("exports/voice_refs/ref_female_young.wav"), young_female_ref_text),
-                ):
-                    if yf_p.exists():
-                        return yf_p, yf_txt, spd
-            spd = 0.95 if age == "elder" else 0.97
-            candidates = [
-                (Path("exports/voice_refs/story_kore.wav"), story_kore_text, spd),
-                (Path("exports/demo_gemini_kore.wav"), default_ref_text, spd),
-                (Path("exports/voice_refs/ref_female_young.wav"), young_female_ref_text, spd),
-            ]
+            # Use expressive female reference clips matched to emotion so female voices never sound flat or sluggish:
+            # - 'intense'/'epic'/'shocked': confident dramatic ref_female_young.wav -> story_leda.wav
+            # - 'cold'/'whisper'/'suspense' or elder: calm mature story_kore.wav -> story_leda.wav
+            # - 'emotional'/'playful'/'conversational' (default): lively, expressive story_leda.wav -> ref_female_young.wav
+            if t_key in ("intense", "epic", "shocked"):
+                spd = 1.02
+                candidates = [
+                    (Path("exports/voice_refs/ref_female_young.wav"), young_female_ref_text, spd),
+                    (Path("exports/voice_refs/story_leda.wav"), story_leda_text, spd),
+                    (Path("exports/voice_refs/story_kore.wav"), story_kore_text, spd),
+                ]
+            elif age == "elder" or t_key in ("cold", "whisper", "suspense"):
+                spd = 0.96 if age == "elder" else 0.99
+                candidates = [
+                    (Path("exports/voice_refs/story_kore.wav"), story_kore_text, spd),
+                    (Path("exports/voice_refs/story_leda.wav"), story_leda_text, spd),
+                    (Path("exports/demo_gemini_kore.wav"), default_ref_text, spd),
+                ]
+            else:
+                spd = 1.01 if age in ("child", "teen") else 1.00
+                candidates = [
+                    (Path("exports/voice_refs/story_leda.wav"), story_leda_text, spd),
+                    (Path("exports/voice_refs/ref_female_young.wav"), young_female_ref_text, spd),
+                    (Path("exports/voice_refs/story_kore.wav"), story_kore_text, spd),
+                    (Path("exports/demo_gemini_kore.wav"), default_ref_text, spd),
+                ]
         elif v == "algenib":
             spd = 0.95 if age == "elder" else 0.97
             candidates = [
@@ -736,6 +1092,66 @@ class VoiceDirector:
             "No reference voice clip found in exports/ (expected demo_gemini_puck.wav / demo_gemini_kore.wav)."
         )
 
+    @staticmethod
+    def _concat_wav_clauses_with_pauses(
+        clause_wavs: List[Tuple[Path, int]],
+        output_wav: Path,
+    ) -> None:
+        """
+        Concatenate multiple F5-Hindi clause WAVs with natural human silence beats between them,
+        applying tiny 8ms edge fades to guarantee zero clicks/pops.
+        """
+        import wave
+        from array import array
+
+        sample_rate = 24000
+        merged = array("h")
+
+        for idx, (wav_path, pause_ms) in enumerate(clause_wavs):
+            if not wav_path.exists():
+                continue
+            with wave.open(str(wav_path), "rb") as wf:
+                sr = wf.getframerate()
+                n_ch = wf.getnchannels()
+                raw = wf.readframes(wf.getnframes())
+            sample_rate = sr
+            arr = array("h")
+            arr.frombytes(raw)
+            if n_ch > 1:
+                arr = array("h", arr[::n_ch])
+
+            # Trim excessive trailing/leading dead air on internal clause boundaries (>80ms)
+            thresh = 240
+            start_i = 0
+            n_s = len(arr)
+            while start_i < n_s and abs(arr[start_i]) < thresh:
+                start_i += 1
+            end_i = n_s
+            while end_i > start_i and abs(arr[end_i - 1]) < thresh:
+                end_i -= 1
+            pad_samples = int(sample_rate * 0.03)
+            s0 = max(0, start_i - pad_samples)
+            s1 = min(n_s, end_i + pad_samples)
+            seg = arr[s0:s1] if s1 > s0 else arr
+
+            # 8ms micro fade-in/out to prevent boundary clicks
+            fade_n = min(int(sample_rate * 0.008), len(seg) // 4)
+            for fi in range(fade_n):
+                mult = fi / float(max(1, fade_n))
+                seg[fi] = int(seg[fi] * mult)
+                seg[len(seg) - 1 - fi] = int(seg[len(seg) - 1 - fi] * mult)
+
+            merged.extend(seg)
+            if pause_ms > 0 and idx < len(clause_wavs) - 1:
+                silence_n = int(sample_rate * (pause_ms / 1000.0))
+                merged.extend([0] * silence_n)
+
+        with wave.open(str(output_wav), "wb") as out_wf:
+            out_wf.setnchannels(1)
+            out_wf.setsampwidth(2)
+            out_wf.setframerate(sample_rate)
+            out_wf.writeframes(merged.tobytes())
+
     def _synthesize_with_f5_hindi(
         self,
         text: str,
@@ -745,33 +1161,92 @@ class VoiceDirector:
         rate: str = "+2%",
         age_group: str = "young_adult",
         defer_mastering: bool = False,
+        prosody: Optional[SceneProsodyPlan] = None,
     ) -> Optional[Path]:
-        """Synthesize natural Hindi speech locally using SPRINGLab/F5-Hindi-24KHz + FFmpeg mastering."""
+        """
+        Synthesize expressive, human-paced Hindi speech locally using SPRINGLab/F5-Hindi-24KHz:
+        - Uses tone-adaptive speed & CFG guidance so intense, suspenseful, emotional, and playful scenes sound distinct
+        - Splits on intentional dramatic pause markers ('...', '—', '[pause]') and inserts real human silence beats
+        - Applies subtle micro-breath emphasis cues before key words
+        """
         model = self._get_f5_hindi_model()
-        ref_file, ref_text, age_speed = self._resolve_f5_ref_audio(voice_name, gender, age_group=age_group)
-        devanagari_text = self.ensure_pure_devanagari_for_indian_accent(
-            self.humanize_text_for_natural_speech(text)
+        plan = prosody or SceneProsodyPlan()
+        ref_file, ref_text, age_speed = self._resolve_f5_ref_audio(
+            voice_name, gender, age_group=age_group, tone=plan.tone
         )
-        # Keep F5-TTS near its native 0.95-0.98 flow speed so diffusion never inserts robotic word-by-word gaps;
-        # smooth pacing for 1.25x video playback is handled via pitch-preserving FFmpeg atempo in _enhance_vocal_audio.
-        eff_speed = max(0.92, round(age_speed * 0.96, 3)) if len(devanagari_text.split()) <= 3 else age_speed
+        humanized = self.humanize_text_for_natural_speech(
+            text,
+            preserve_pauses=True,
+            emphasis_words=plan.emphasis_words,
+        )
+        clauses = self._split_dramatic_clauses(humanized)
+
+        # Blend character age speed with tone prosody speed (staying in F5's organic sweet spot)
+        # For female F5-Hindi voices:
+        # - Keep CFG organic (1.75..1.95) because high CFG (>2.2) causes metallic/AI vocoder buzz on female formants
+        # - Use higher nfe_step (32) for cleaner, smoother human female diffusion
+        # - Handle speed natively in F5 (no FFmpeg atempo WSOLA artifacts)
+        is_female = (gender or "").strip().lower() == "female"
+        base_speed = round((plan.f5_speed * 0.68) + (age_speed * 0.32), 3)
+        if is_female:
+            base_speed = max(0.98, min(1.06, round(base_speed + 0.04, 3)))
+            cfg_val = max(1.75, min(1.95, round(float(plan.f5_cfg) * 0.80, 2)))
+        else:
+            base_speed = max(0.87, min(1.05, base_speed))
+            cfg_val = max(1.65, min(2.55, float(plan.f5_cfg)))
         temp_wav = output_file.with_suffix(".f5_temp.wav")
         output_file.parent.mkdir(parents=True, exist_ok=True)
-        nfe_steps = max(12, min(32, int(os.environ.get("STUDIO_F5_NFE_STEP", "20") or 20)))
-        model.infer(
-            ref_file=str(ref_file),
-            ref_text=ref_text,
-            gen_text=devanagari_text,
-            file_wave=str(temp_wav),
-            speed=eff_speed,
-            nfe_step=nfe_steps,
-            cfg_strength=2.0,
-            remove_silence=False,
-            cross_fade_duration=0.15,
-        )
+        default_nfe = int(os.environ.get("STUDIO_F5_NFE_STEP", "20") or 20)
+        nfe_steps = max(28, min(32, default_nfe + 10)) if is_female else max(12, min(32, default_nfe))
+
+        if len(clauses) <= 1:
+            devanagari_text = self.ensure_pure_devanagari_for_indian_accent(clauses[0][0])
+            eff_speed = max(0.87, round(base_speed * 0.96, 3)) if len(devanagari_text.split()) <= 3 else base_speed
+            model.infer(
+                ref_file=str(ref_file),
+                ref_text=ref_text,
+                gen_text=devanagari_text,
+                file_wave=str(temp_wav),
+                speed=eff_speed,
+                nfe_step=nfe_steps,
+                cfg_strength=cfg_val,
+                remove_silence=False,
+                cross_fade_duration=0.15,
+            )
+        else:
+            clause_wavs: List[Tuple[Path, int]] = []
+            try:
+                for c_idx, (c_text, pause_ms) in enumerate(clauses):
+                    dev_clause = self.ensure_pure_devanagari_for_indian_accent(c_text)
+                    c_wav = output_file.with_suffix(f".f5_c{c_idx}.wav")
+                    # Slightly emphasize punchy tail clause after a dramatic pause
+                    c_speed = max(0.87, round(base_speed * 0.96, 3)) if len(dev_clause.split()) <= 3 else base_speed
+                    c_cfg = min(2.55, round(cfg_val + 0.12, 2)) if c_idx == len(clauses) - 1 else cfg_val
+                    model.infer(
+                        ref_file=str(ref_file),
+                        ref_text=ref_text,
+                        gen_text=dev_clause,
+                        file_wave=str(c_wav),
+                        speed=c_speed,
+                        nfe_step=nfe_steps,
+                        cfg_strength=c_cfg,
+                        remove_silence=False,
+                        cross_fade_duration=0.15,
+                    )
+                    clause_wavs.append((c_wav, pause_ms))
+                self._concat_wav_clauses_with_pauses(clause_wavs, temp_wav)
+            finally:
+                for c_wav, _ in clause_wavs:
+                    if c_wav.exists():
+                        try:
+                            c_wav.unlink()
+                        except Exception:
+                            pass
+
         if defer_mastering:
             return temp_wav
-        self._enhance_vocal_audio(temp_wav, output_file, rate="-8%")
+        rate_str = f"{plan.atempo_pct:+d}%"
+        self._enhance_vocal_audio(temp_wav, output_file, rate=rate_str, prosody=plan)
         if temp_wav.exists():
             try:
                 temp_wav.unlink()
@@ -779,36 +1254,49 @@ class VoiceDirector:
                 pass
         return None
 
-    def _enhance_vocal_audio(self, raw_audio: Path, target_audio: Path, rate: str = "+0%") -> None:
+    def _enhance_vocal_audio(
+        self,
+        raw_audio: Path,
+        target_audio: Path,
+        rate: str = "+0%",
+        prosody: Optional[SceneProsodyPlan] = None,
+    ) -> None:
         """
-        Apply Modern Storytelling Broadcast Mastering Chain via FFmpeg:
-        - Smoothly tightens awkward >0.20s diffusion pauses down to a natural 0.09s breath (via stop_silence=0.09)
-          so speech never halts word-by-word ('atak-atak ke') and never clips words
-        - Warm 165Hz chest body, clean 290Hz de-mud, crisp 3.4kHz & 7.5kHz studio presence
-        - Gentle vocal compression + dynaudnorm for intimate, upfront Gemini-like storytelling clarity
-          without single-word loudnorm buffer crashes
+        Apply Human Storytelling Broadcast Mastering Chain via FFmpeg:
+        - Preserves real dramatic pauses & breaths (tone-adaptive silenceremove instead of chopping pauses to 90ms)
+        - Uses tone-adaptive trailing breathing room (90ms fast cuts to 400ms suspense reveals)
+        - Preserves whisper-to-shout vocal dynamics (gentle compression + capped dynaudnorm m=3.5 instead of 10.0)
+        - Subtle tone-tailored EQ warmth/presence so every mood feels organic and intimate
         """
+        plan = prosody or SceneProsodyPlan()
+
+        # Respect explicit rate arg if non-zero, otherwise use prosody plan tempo
+        eff_rate = rate if (rate and rate.strip() not in ("+0%", "0%")) else f"{plan.atempo_pct:+d}%"
         atempo_filter = ""
-        m = re.match(r"^([+-]?\d+)\s*%$", (rate or "+0%").strip())
+        m = re.match(r"^([+-]?\d+)\s*%$", (eff_rate or "+0%").strip())
         if m:
             pct = int(m.group(1))
             if pct != 0:
-                factor = max(0.75, min(1.50, 1.0 + (pct / 100.0)))
+                factor = max(0.80, min(1.35, 1.0 + (pct / 100.0)))
                 atempo_filter = f"atempo={factor:.2f},"
 
+        pad_sec = max(0.06, min(0.75, plan.pause_after_ms / 1000.0))
+        gain_filter = f"volume={plan.gain_db:+.1f}dB," if abs(plan.gain_db) >= 0.2 else ""
+
         filter_str = (
-            "silenceremove=start_periods=1:start_silence=0.04:start_threshold=-44dB:"
-            "stop_periods=-1:stop_duration=0.20:stop_silence=0.09:stop_threshold=-38dB,"
+            f"silenceremove=start_periods=1:start_silence=0.03:start_threshold=-46dB:"
+            f"stop_periods=-1:stop_duration={plan.stop_duration_sec:.2f}:stop_silence={plan.stop_silence_sec:.2f}:stop_threshold=-40dB,"
             f"{atempo_filter}"
             "highpass=f=75,"
-            "equalizer=f=165:t=q:w=1.2:g=1.4,"
-            "equalizer=f=290:t=q:w=1.5:g=-2.0,"
-            "equalizer=f=3400:t=q:w=1.2:g=2.2,"
-            "equalizer=f=7500:t=q:w=1.4:g=1.2,"
-            "acompressor=threshold=-18dB:ratio=2.4:attack=8:release=110:makeup=1.5,"
+            f"equalizer=f={plan.eq_low_freq}:t=q:w=1.2:g={plan.eq_low_gain:.1f},"
+            "equalizer=f=290:t=q:w=1.5:g=-1.8,"
+            f"equalizer=f={plan.eq_presence_freq}:t=q:w=1.2:g={plan.eq_presence_gain:.1f},"
+            f"equalizer=f=7500:t=q:w=1.4:g={plan.eq_air_gain:.1f},"
+            "acompressor=threshold=-20dB:ratio=1.8:attack=12:release=140:makeup=1.0,"
+            f"{gain_filter}"
             "afade=t=in:st=0:d=0.015,"
-            "apad=pad_dur=0.22,"
-            "dynaudnorm=f=150:g=15:p=0.90:m=10.0"
+            f"apad=pad_dur={pad_sec:.3f},"
+            "dynaudnorm=f=240:g=19:p=0.88:m=3.5"
         )
         cmd = [
             "ffmpeg", "-y",
@@ -837,6 +1325,7 @@ class VoiceDirector:
         tts_prompt: str,
         clean_voice: str = "Puck",
         is_batch: bool = False,
+        style_direction: Optional[str] = None,
     ) -> bytes:
         """
         Request 24,000 Hz 16-bit mono signed PCM audio bytes from Google Gemini Native Audio TTS.
@@ -888,6 +1377,13 @@ class VoiceDirector:
         if clean_voice not in GEMINI_TTS_VOICES:
             clean_voice = "Puck"
         devanagari_prompt = self.ensure_pure_devanagari_for_indian_accent(tts_prompt)
+        if style_direction:
+            final_tts_prompt = (
+                f"Perform the following Hindi storytelling lines with human emotion, natural breaths, "
+                f"and varied pacing ({style_direction}):\n\n{devanagari_prompt}"
+            )
+        else:
+            final_tts_prompt = devanagari_prompt
 
         # Lock strictly to 'gemini-2.5-flash-preview-tts' across ALL configured AI Studio keys (AIza + AQ.)
         # so the Puck voice timbre stays 100% identical to your previously built chapters
@@ -913,7 +1409,7 @@ class VoiceDirector:
                     payload = {
                         "contents": [{
                             "role": "user",
-                            "parts": [{"text": devanagari_prompt}]
+                            "parts": [{"text": final_tts_prompt}]
                         }],
                         "generationConfig": {
                             "responseModalities": ["AUDIO"],
@@ -1276,10 +1772,15 @@ class VoiceDirector:
             return False
 
         clean_voice = batch_items[0][3]
-        rate_str = batch_items[0][2].rate or "+2%"
+        first_prosody = self.plan_scene_prosody(batch_items[0][0], batch_items[0][2])
+        rate_str = f"{first_prosody.atempo_pct:+d}%"
         out_dir = batch_items[0][1].parent
         texts = [
-            self.humanize_text_for_natural_speech(sc.narration_text or sc.subtitle_text or "...")
+            self.humanize_text_for_natural_speech(
+                sc.narration_text or sc.subtitle_text or "...",
+                preserve_pauses=True,
+                emphasis_words=getattr(sc, "emphasis_words", None),
+            )
             for sc, _, _, _ in batch_items
         ]
         # Ensure every scene ends with clear sentence-final punctuation so Gemini TTS pauses cleanly
@@ -1290,7 +1791,7 @@ class VoiceDirector:
                 t_clean += "।"
             formatted_lines.append(t_clean)
 
-        # Join with clean paragraph breaks (no ellipses '...' so Gemini never sighs/hums between scenes)
+        # Join with clean paragraph breaks so Gemini breathes naturally between scenes
         combined_prompt = "\n\n".join(formatted_lines)
 
         try:
@@ -1298,6 +1799,7 @@ class VoiceDirector:
                 tts_prompt=combined_prompt,
                 clean_voice=clean_voice,
                 is_batch=True,
+                style_direction=first_prosody.gemini_direction,
             )
             mastered_pcm = self._master_batch_pcm(raw_pcm, out_dir, rate=rate_str)
             pcm_slices = self._split_pcm_into_scenes(mastered_pcm, formatted_lines)
@@ -1334,6 +1836,7 @@ class VoiceDirector:
         output_file: Path,
         voice_id: str = "Puck",
         rate: str = "+2%",
+        prosody: Optional[SceneProsodyPlan] = None,
     ) -> None:
         """
         Synthesize ultra-realistic human speech for a single scene/preview using Google Gemini Native Audio TTS.
@@ -1344,7 +1847,12 @@ class VoiceDirector:
             raise RuntimeError("Gemini TTS daily free-tier quota reached")
 
         from manhwa_studio.story.character_registry import GEMINI_TTS_VOICES
-        clean_text = self.humanize_text_for_natural_speech(text)
+        plan = prosody or SceneProsodyPlan()
+        clean_text = self.humanize_text_for_natural_speech(
+            text,
+            preserve_pauses=True,
+            emphasis_words=plan.emphasis_words,
+        )
         clean_voice = (voice_id or "Puck").replace("gemini:", "").strip()
         if clean_voice not in GEMINI_TTS_VOICES:
             clean_voice = "Puck"
@@ -1353,6 +1861,7 @@ class VoiceDirector:
             tts_prompt=clean_text,
             clean_voice=clean_voice,
             is_batch=False,
+            style_direction=plan.gemini_direction,
         )
         temp_wav = output_file.with_suffix(".temp.wav")
         with wave.open(str(temp_wav), "wb") as wf:
@@ -1361,7 +1870,8 @@ class VoiceDirector:
             wf.setframerate(24000)
             wf.writeframes(pcm_bytes)
 
-        self._enhance_vocal_audio(temp_wav, output_file, rate=rate or "+2%")
+        eff_rate = f"{plan.atempo_pct:+d}%" if prosody else (rate or "+2%")
+        self._enhance_vocal_audio(temp_wav, output_file, rate=eff_rate, prosody=plan)
         if temp_wav.exists():
             try:
                 temp_wav.unlink()
@@ -1590,8 +2100,48 @@ class VoiceDirector:
             use_f5_local = (tts_pref in ("f5_hindi", "f5", "indicf5")) or (
                 tts_pref == "auto" and self._is_f5_hindi_available()
             )
-            if use_f5_local:
-                sc_gender = getattr(scene, "speaker_gender", None) or self.detect_scene_gender(scene)
+            prosody_plan = self.plan_scene_prosody(scene, voice_setting)
+            sc_gender = getattr(scene, "speaker_gender", None) or self.detect_scene_gender(scene)
+            female_tts_pref = os.environ.get("FEMALE_TTS_PROVIDER", "gemini").strip().lower()
+            route_female_gemini = (
+                use_f5_local
+                and sc_gender == "female"
+                and female_tts_pref in ("gemini", "gemini-tts")
+            )
+            if route_female_gemini:
+                spk_l = (getattr(scene, "speaker", "") or "").lower()
+                if gemini_voice not in ("Aoede", "Leda"):
+                    gemini_voice = (
+                        "Aoede"
+                        if (
+                            prosody_plan.tone in ("emotional", "suspense", "cold", "epic", "whisper")
+                            or any(k in spk_l for k in ("lady", "queen", "empress", "mother", "dragon", "countess", "alicia", "mun", "iseol", "elder"))
+                        )
+                        else "Leda"
+                    )
+                try:
+                    await asyncio.to_thread(
+                        self._synthesize_with_gemini,
+                        text,
+                        output_file,
+                        gemini_voice,
+                        rate_str,
+                        prosody_plan,
+                    )
+                except Exception as fem_err:
+                    logger.warning(f"Single-scene Gemini female ({gemini_voice}) failed ({fem_err}); falling back to F5-Hindi.")
+                    await asyncio.to_thread(
+                        self._synthesize_with_f5_hindi,
+                        text,
+                        output_file,
+                        gemini_voice,
+                        sc_gender,
+                        rate_str,
+                        "young_adult",
+                        False,
+                        prosody_plan,
+                    )
+            elif use_f5_local:
                 await asyncio.to_thread(
                     self._synthesize_with_f5_hindi,
                     text,
@@ -1599,6 +2149,9 @@ class VoiceDirector:
                     gemini_voice,
                     sc_gender,
                     rate_str,
+                    "young_adult",
+                    False,
+                    prosody_plan,
                 )
             else:
                 await asyncio.to_thread(
@@ -1607,6 +2160,7 @@ class VoiceDirector:
                     output_file,
                     gemini_voice,
                     rate_str,
+                    prosody_plan,
                 )
             if output_file.exists() and output_file.stat().st_size > 500:
                 return self._get_audio_duration(output_file)
@@ -1849,10 +2403,20 @@ class VoiceDirector:
         # Determine active TTS engine:
         # 'auto' -> use local F5-Hindi-24KHz on CUDA GPU (unlimited, fast); fall back to Gemini TTS on CPU-only servers
         tts_pref = os.environ.get("TTS_PROVIDER", "auto").strip().lower()
-        use_f5_hindi = (tts_pref in ("f5_hindi", "f5", "indicf5")) or (
-            tts_pref == "auto" and self._is_f5_hindi_available()
+        use_elevenlabs = tts_pref in ("elevenlabs", "eleven_labs", "11labs")
+        use_f5_hindi = (not use_elevenlabs) and (
+            (tts_pref in ("f5_hindi", "f5", "indicf5"))
+            or (tts_pref == "auto" and self._is_f5_hindi_available())
         )
-        engine_tag = "v16_f5_hindi_smooth_flow" if use_f5_hindi else "v13_multi_character_gemini"
+        if use_elevenlabs:
+            engine_tag = "v19_elevenlabs_human_prosody"
+            engine_label = "ElevenLabs Human Prosody AI"
+        elif use_f5_hindi:
+            engine_tag = "v19_hybrid_f5_male_gemini_female"
+            engine_label = "Hybrid F5-Hindi (Male) + Gemini Leda/Aoede (Female)"
+        else:
+            engine_tag = "v19_gemini_human_prosody"
+            engine_label = "Multi-Character Gemini TTS (Human Prosody)"
         engine_marker = output_dir / f".voice_engine_{engine_tag}"
         if force_rebuild or not engine_marker.exists():
             seg_dir = output_dir.parent / "renders" / "segments"
@@ -1878,7 +2442,6 @@ class VoiceDirector:
             except Exception:
                 pass
 
-        engine_label = "Local F5-Hindi-24KHz (GPU)" if use_f5_hindi else "Multi-Character Gemini TTS"
         logger.info(f"Beginning {engine_label} dubbing for {len(manifest.scenes)} scenes (Series: '{self.profile.series_name}')...")
 
         # 0. Crop & confirm character faces/names/genders/ages once per manhwa (cache-first)
@@ -1904,17 +2467,168 @@ class VoiceDirector:
             if not (out_file.exists() and out_file.stat().st_size > 500):
                 pending_items.append(item_tuple)
 
-        # 2. Synthesize pending scenes via Local F5-Hindi-24KHz (if GPU/enabled) OR batched Gemini TTS
-        if pending_items and use_f5_hindi:
+        # Hybrid Female Voice Routing (DEFAULT ON when Gemini API key is configured):
+        # Male & Narrator scenes use fast, unlimited local F5-Hindi GPU (human prosody),
+        # while Female scenes automatically use Gemini Native Audio ('Leda' & 'Aoede') for
+        # studio-grade human female acting — with seamless fallback to clean F5-Hindi if needed.
+        female_tts_pref = os.environ.get("FEMALE_TTS_PROVIDER", "gemini").strip().lower()
+        has_gemini_key = bool(
+            os.environ.get("GEMINI_API_KEY", "").strip()
+            or os.environ.get("GEMINI_API_KEYS", "").strip()
+            or (
+                Path(".env").exists()
+                and any(
+                    ln.strip().startswith(("GEMINI_API_KEY=", "GEMINI_API_KEYS="))
+                    and len(ln.split("=", 1)[1].strip("\"' ")) > 5
+                    for ln in Path(".env").read_text(encoding="utf-8").splitlines()
+                )
+            )
+        )
+        if female_tts_pref in ("gemini", "gemini-tts") and not has_gemini_key:
+            female_tts_pref = "f5_hindi"
+
+        if pending_items and use_f5_hindi and female_tts_pref in ("gemini", "gemini-tts", "elevenlabs", "11labs"):
+            female_pending = [
+                it for it in pending_items
+                if (getattr(it[0], "speaker_gender", None) or self.detect_scene_gender(it[0])) == "female"
+            ]
+            if female_pending:
+                logger.info(
+                    f"Hybrid Female Voice Routing: synthesizing {len(female_pending)} female scene(s) "
+                    f"via '{female_tts_pref}' (Leda/Aoede) while male/narrator scenes use local F5-Hindi..."
+                )
+                routed_ids = set()
+                if female_tts_pref in ("gemini", "gemini-tts"):
+                    from collections import defaultdict
+                    fem_groups: Dict[Tuple[str, str], List[Tuple[SceneItem, Path, VoiceSetting, str]]] = defaultdict(list)
+                    for it in female_pending:
+                        sc_f, out_f, vc_f, v_name_f = it
+                        f_plan = self.plan_scene_prosody(sc_f, vc_f)
+                        spk_l = (getattr(sc_f, "speaker", "") or "").lower()
+                        # Cast strictly between user-approved natural Gemini female voices:
+                        # - 'Aoede' (Option B): warm, expressive, emotional/mature/regal roles
+                        # - 'Leda'  (Option C): lively, natural young Indian woman (default/playful/conversational)
+                        if v_name_f in ("Aoede", "Leda"):
+                            f_voice = v_name_f
+                        elif (
+                            f_plan.tone in ("emotional", "suspense", "cold", "epic", "whisper")
+                            or any(k in spk_l for k in ("lady", "queen", "empress", "mother", "dragon", "countess", "alicia", "mun", "iseol", "elder"))
+                        ):
+                            f_voice = "Aoede"
+                        else:
+                            f_voice = "Leda"
+                        fem_groups[(f_voice, f_plan.tone)].append((sc_f, out_f, vc_f, f_voice))
+                    for (fv, ftone), f_batch in fem_groups.items():
+                        logger.info(
+                            f"Synthesizing {len(f_batch)} female scene(s) via Gemini Native Audio "
+                            f"(voice={fv}, tone={ftone})..."
+                        )
+                        if self._synthesize_batch_with_gemini(f_batch):
+                            for sc_f, _, _, _ in f_batch:
+                                routed_ids.add(sc_f.scene_id)
+                        else:
+                            logger.warning(
+                                f"Gemini female batch ({fv}, {ftone}) unavailable; falling back to clean F5-Hindi nfe=32."
+                            )
+                elif female_tts_pref in ("elevenlabs", "11labs"):
+                    from manhwa_studio.voice.provider_factory import ElevenLabsTTSProvider
+                    el_prov = ElevenLabsTTSProvider()
+                    fem_el_vid = os.environ.get("ELEVENLABS_FEMALE_VOICE_ID", "").strip() or os.environ.get("ELEVENLABS_VOICE_ID", "").strip()
+                    if fem_el_vid:
+                        for sc_f, out_f, vc_f, _ in female_pending:
+                            f_plan = self.plan_scene_prosody(sc_f, vc_f)
+                            raw_tmp = out_f.with_suffix(".el_raw.mp3")
+                            try:
+                                el_prov.synthesize(
+                                    text=self.humanize_text_for_natural_speech(
+                                        sc_f.narration_text or sc_f.subtitle_text or "",
+                                        preserve_pauses=True,
+                                        emphasis_words=f_plan.emphasis_words,
+                                    ),
+                                    output_path=raw_tmp,
+                                    voice_id=fem_el_vid,
+                                    stability=f_plan.el_stability,
+                                    style=f_plan.el_style,
+                                )
+                                if raw_tmp.exists():
+                                    self._enhance_vocal_audio(raw_tmp, out_f, rate="+0%", prosody=f_plan)
+                                    routed_ids.add(sc_f.scene_id)
+                            except Exception as exc:
+                                logger.warning(f"Hybrid ElevenLabs female fallback to F5 for {sc_f.scene_id}: {exc}")
+                            finally:
+                                raw_tmp.unlink(missing_ok=True)
+                if routed_ids:
+                    pending_items = [it for it in pending_items if it[0].scene_id not in routed_ids]
+
+        # 2. Synthesize pending scenes via ElevenLabs, Local F5-Hindi-24KHz, OR batched Gemini TTS
+        if pending_items and use_elevenlabs:
+            from manhwa_studio.voice.provider_factory import ElevenLabsTTSProvider
+
+            el_provider = ElevenLabsTTSProvider()
+            default_el_voice = os.environ.get("ELEVENLABS_VOICE_ID", "").strip() or "pNInz6obpgDQGcFmaJgB"
+            female_el_voice = os.environ.get("ELEVENLABS_FEMALE_VOICE_ID", "").strip() or default_el_voice
+
+            logger.info(
+                f"Synthesizing {len(pending_items)} pending scenes with ElevenLabs "
+                f"(primary voice_id={default_el_voice})..."
+            )
+            for p_idx, (sc, out_file, voice_cfg, _voice_name) in enumerate(pending_items, start=1):
+                sc_gender = getattr(sc, "speaker_gender", None) or self.detect_scene_gender(sc)
+                cfg_vid = (voice_cfg.voice_id or "").strip()
+                if cfg_vid.startswith("elevenlabs:"):
+                    el_vid = cfg_vid.split(":", 1)[1].strip() or default_el_voice
+                elif sc_gender == "female":
+                    el_vid = female_el_voice
+                else:
+                    el_vid = default_el_voice
+
+                prosody_plan = self.plan_scene_prosody(sc, voice_cfg)
+                raw_tmp = out_file.with_suffix(".el_raw.mp3")
+                try:
+                    el_provider.synthesize(
+                        text=self.humanize_text_for_natural_speech(
+                            sc.narration_text or sc.subtitle_text or "",
+                            preserve_pauses=True,
+                            emphasis_words=prosody_plan.emphasis_words,
+                        ),
+                        output_path=raw_tmp,
+                        voice_id=el_vid,
+                        stability=prosody_plan.el_stability,
+                        style=prosody_plan.el_style,
+                    )
+                    if raw_tmp.exists():
+                        self._enhance_vocal_audio(
+                            raw_tmp,
+                            out_file,
+                            rate=f"{prosody_plan.atempo_pct:+d}%",
+                            prosody=prosody_plan,
+                        )
+                finally:
+                    if raw_tmp.exists():
+                        try:
+                            raw_tmp.unlink()
+                        except Exception:
+                            pass
+
+                if p_idx % 10 == 0 or p_idx == len(pending_items):
+                    logger.info(
+                        f"ElevenLabs progress: [{p_idx}/{len(pending_items)}] scenes -> {sc.speaker} ({el_vid}, tone={prosody_plan.tone})"
+                    )
+        elif pending_items and use_f5_hindi:
             from concurrent.futures import ThreadPoolExecutor
 
-            logger.info(f"Synthesizing {len(pending_items)} pending scenes locally with SPRINGLab/F5-Hindi-24KHz...")
+            logger.info(f"Synthesizing {len(pending_items)} pending scenes locally with SPRINGLab/F5-Hindi-24KHz (Human Prosody)...")
             master_pool = ThreadPoolExecutor(max_workers=min(6, max(2, (os.cpu_count() or 4) // 2)))
             master_futures = []
 
-            def _master_and_clean(wav_p: Path, mp3_p: Path) -> None:
+            def _master_and_clean(wav_p: Path, mp3_p: Path, plan: SceneProsodyPlan) -> None:
                 try:
-                    self._enhance_vocal_audio(wav_p, mp3_p, rate="-8%")
+                    self._enhance_vocal_audio(
+                        wav_p,
+                        mp3_p,
+                        rate=f"{plan.atempo_pct:+d}%",
+                        prosody=plan,
+                    )
                 finally:
                     if wav_p.exists():
                         try:
@@ -1927,30 +2641,36 @@ class VoiceDirector:
                     sc_gender = getattr(sc, "speaker_gender", None) or self.detect_scene_gender(sc)
                     reg_prof = registry.find_by_name(sc.speaker or "")
                     sc_age = reg_prof.age_group if reg_prof else "young_adult"
+                    prosody_plan = self.plan_scene_prosody(sc, voice_cfg)
                     temp_wav = self._synthesize_with_f5_hindi(
                         text=sc.narration_text or sc.subtitle_text or "",
                         output_file=out_file,
                         voice_name=voice_name,
                         gender=sc_gender,
-                        rate=voice_cfg.rate or "+2%",
+                        rate=f"{prosody_plan.atempo_pct:+d}%",
                         age_group=sc_age,
                         defer_mastering=True,
+                        prosody=prosody_plan,
                     )
                     if temp_wav and temp_wav.exists():
-                        master_futures.append(master_pool.submit(_master_and_clean, temp_wav, out_file))
+                        master_futures.append(master_pool.submit(_master_and_clean, temp_wav, out_file, prosody_plan))
                     if p_idx % 10 == 0 or p_idx == len(pending_items):
-                        logger.info(f"F5-Hindi progress: [{p_idx}/{len(pending_items)}] scenes -> {sc.speaker} ({voice_name})")
+                        logger.info(
+                            f"F5-Hindi progress: [{p_idx}/{len(pending_items)}] scenes -> {sc.speaker} "
+                            f"({voice_name}, tone={prosody_plan.tone}, spd={prosody_plan.f5_speed:.2f}, pause={prosody_plan.pause_after_ms}ms)"
+                        )
                 for mf in master_futures:
                     mf.result()
             finally:
                 master_pool.shutdown(wait=True)
                 self.release_f5_gpu_memory()
         elif pending_items:
-            max_batch_size = 36
+            max_batch_size = 18
             from collections import defaultdict
             grouped_by_voice: Dict[Tuple[str, str], List[Tuple[SceneItem, Path, VoiceSetting, str]]] = defaultdict(list)
             for item in pending_items:
-                grouped_by_voice[(item[3], item[2].rate or "+2%")].append(item)
+                sc_plan = self.plan_scene_prosody(item[0], item[2])
+                grouped_by_voice[(item[3], sc_plan.tone)].append(item)
 
             voice_batches: List[List[Tuple[SceneItem, Path, VoiceSetting, str]]] = []
             for items in grouped_by_voice.values():
@@ -2007,13 +2727,15 @@ class VoiceDirector:
                 sc_gender = getattr(scene, "speaker_gender", None) or self.detect_scene_gender(scene)
                 reg_prof = registry.find_by_name(scene.speaker or "")
                 sc_age = reg_prof.age_group if reg_prof else "young_adult"
+                prosody_plan = self.plan_scene_prosody(scene, voice_cfg)
                 self._synthesize_with_f5_hindi(
                     text=scene.narration_text or scene.subtitle_text or "",
                     output_file=out_file,
                     voice_name=gemini_voice,
                     gender=sc_gender,
-                    rate=voice_cfg.rate or "+2%",
+                    rate=f"{prosody_plan.atempo_pct:+d}%",
                     age_group=sc_age,
+                    prosody=prosody_plan,
                 )
             else:
                 asyncio.run(self._synthesize_scene_async(scene, out_file, voice_cfg))

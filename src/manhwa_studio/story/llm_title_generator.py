@@ -737,6 +737,10 @@ class DialogueSceneItem(BaseModel):
     speaker: str = "Narrator"
     speaker_gender: Optional[str] = None
     scene_purpose: str = "dialogue"
+    delivery_tone: Optional[str] = None
+    speech_speed: Optional[float] = None
+    pause_after_ms: Optional[int] = None
+    emphasis_words: List[str] = Field(default_factory=list)
     hindi_text: str = ""
     suggested_panel: str = ""
     motion_preset: str = "slow_zoom_in"
@@ -861,6 +865,10 @@ def generate_chapter_screenplay(
                         speaker=sc.get("speaker", "Narrator"),
                         speaker_gender=sc.get("speaker_gender"),
                         scene_purpose=sc.get("scene_purpose", "dialogue"),
+                        delivery_tone=sc.get("delivery_tone"),
+                        speech_speed=sc.get("speech_speed"),
+                        pause_after_ms=sc.get("pause_after_ms"),
+                        emphasis_words=list(sc.get("emphasis_words") or []),
                         hindi_text=sc.get("hindi_text", ""),
                         suggested_panel=sc.get("suggested_panel", ""),
                         motion_preset=sc.get("motion_preset", "pan_up"),
@@ -930,28 +938,36 @@ def generate_chapter_screenplay(
             pass
 
         prompt_text = (
-            f"You are an elite anime & manhwa comic dub director and translator.\n"
+            f"You are an elite HUMAN Indian Hinglish manhwa storyteller, analyst, and reviewer (NOT an AI translator or news anchor).\n"
             f"Series: '{series}', Chapter {chapter} ({part_context}), Batch {b_idx + 1} of {len(batches)}.\n"
             f"Attached are {len(batch)} CONSECUTIVE manhwa panels in exact reading order: {', '.join(batch)}.\n\n"
             f"{registry_roster_block}"
-            f"CRITICAL RULES FOR 100% AUTHENTIC COMIC DUB (ZERO SKIPPED PANELS):\n"
-            f"1. ZERO SKIPPED PANELS: You MUST return a dialogue scene for EVERY SINGLE ONE of the {len(batch)} attached panels in exact order.\n"
-            f"2. NO SILENCE OR ELLIPSES ('...'): Spoken voiceover is required for EVERY panel. 'hindi_text' must NEVER be empty or just dots ('...'). Every panel MUST contain real Hindi words for voice acting.\n"
-            f"3. MODERN ENERGETIC CONVERSATIONAL HINDI IN 100% DEVANAGARI SCRIPT:\n"
-            f"   - Speak like an official Netflix/Crunchyroll Hindi anime dubber! Use natural everyday spoken Hindi mixed with modern action terms written in DEVANAGARI script (e.g., सिस्टम, लेवल, पॉवर, ऑरा, अटैक, टेक्निक, स्वॉर्ड, स्किल, मास्टर, यंग मास्टर, क्लैन, गार्ड, डेंजर, टारगेट, बॉस, सीक्रेट, स्पीड, चैलेंज).\n"
-            f"   - Write ALL words in Devanagari script (do NOT use Latin/English alphabet letters) so the Indian TTS voice maintains a 100% consistent Indian accent without shifting to a British/UK accent.\n"
-            f"   - STRICTLY AVOID hard, textbook, bookish, or Sanskritized Hindi words (DO NOT use words like 'आत्मा-संयोजन', 'अवलोकन', 'कदाचित', 'प्रतीक्षा', 'विनाशकारी', 'साजिशों का साया', 'मंजर', 'सन्नाटा', 'प्रहार', 'आंतरिक ऊर्जा').\n"
-            f"   - GOOD EXAMPLES: 'इस कल्ट में हर कदम पर मौत खड़ी है, पर आज उसका सामना असली शैतान से होने वाला है!'\n"
-            f"   - GOOD EXAMPLES: 'यह खतरनाक सीन देख कर भी उसका रिएक्शन एकदम कोल्ड और निडर था!'\n"
-            f"   - GOOD EXAMPLES: 'वॉर्निंग मास्टर! आपकी बॉडी में खतरनाक जहर फैल रहा है, नैनो स्कैन तुरंत शुरू हो रहा है!'\n"
-            f"4. TRANSLATE WHAT CHARACTERS ACTUALLY SPEAK: Read the speech bubbles and text in each panel and translate them directly into punchy, natural spoken Hindi dialogue (Devanagari script).\n"
-            f"5. SILENT / ACTION / COVER PANELS: If a panel has no speech bubble, set 'speaker': 'Narrator' (or the character's internal reaction) and give a punchy, high-tension 1-sentence Hindi line that drives curiosity.\n"
-            f"6. MOTION: Assign 'motion_preset': 'pan_up' (bottom-to-up vertical webtoon slide) or 'pan_down'.\n"
+            f"CRITICAL RULES FOR HUMAN-LIKE STORYTELLING & VOICE ACTING (ZERO SKIPPED PANELS):\n"
+            f"1. ZERO SKIPPED PANELS: You MUST return a scene for EVERY SINGLE ONE of the {len(batch)} attached panels in exact order.\n"
+            f"2. NO EMPTY LINES OR DOT-ONLY LINES: Spoken voiceover is required for EVERY panel. 'hindi_text' must NEVER be empty or just '...'.\n"
+            f"3. HUMAN CONVERSATIONAL RHYTHM, PAUSES & EMPHASIS (ZERO AI-SOUNDING PROSE):\n"
+            f"   - VARY SENTENCE LENGTHS: Mix short 2-5 word punchy beats ('पर एक सेकंड...', 'सब कुछ शांत हो गया।', 'और फिर — खेल खत्म!') with medium flowing sentences. NEVER repeat the same 15-word formula on every panel.\n"
+            f"   - NATURAL PAUSES: Use '...' for a suspenseful human pause before a twist/reveal, and '—' for a sharp dramatic pivot.\n"
+            f"   - SPEAK LIKE A REAL HUMAN STORYTELLER: Use natural spoken transitions ('अब ध्यान से देखो,', 'यहीं पर असली ट्विस्ट आता है,', 'सोचो ज़रा,', 'और तभी...') and rhetorical questions.\n"
+            f"   - STRICTLY BAN AI CLICHÉS & FAKE LAUGH/GROAN TEXT: NEVER write 'यह कोई मामूली लड़ाई नहीं थी, बल्कि...', 'चारों तरफ गूंज रही थी', 'अतीत की उस भयानक रात में', or literal 'हेहेहे!', 'हाहाहा!', 'आह!' (TTS reads those robotically).\n"
+            f"4. MODERN ENERGETIC CONVERSATIONAL HINGLISH IN 100% DEVANAGARI SCRIPT:\n"
+            f"   - Mix everyday spoken Hindi with modern words in DEVANAGARI phonetics (सिस्टम, लेवल, पावर, ऑरा, अटैक, टेक्निक, स्वॉर्ड, स्किल, मास्टर, क्लैन, गार्ड, डेंजर, टारगेट, बॉस, सीक्रेट, स्पीड, चैलेंज, ट्विस्ट, सिचुएशन, प्लान, कंट्रोल).\n"
+            f"   - STRICTLY AVOID heavy textbook/Sanskritized Hindi ('प्रहार', 'अवलोकन', 'कदाचित', 'प्रतीक्षा', 'विनाशकारी', 'मंजर', 'सन्नाटा', 'आंतरिक ऊर्जा').\n"
+            f"5. PROSODY METADATA FOR EACH SCENE:\n"
+            f"   - 'scene_purpose': 'hook', 'dialogue', 'action', 'reveal', 'commentary', 'climax', 'cliffhanger', or 'verdict'.\n"
+            f"   - 'delivery_tone': 'conversational', 'intense', 'suspense', 'cold', 'shocked', 'emotional', 'playful', 'epic', or 'whisper'.\n"
+            f"   - 'speech_speed': float 0.88 (slow dramatic/suspense) to 1.08 (fast action); default 1.0.\n"
+            f"   - 'pause_after_ms': int ms after scene (80 rapid cut, 180-220 normal, 360-450 big reveal/cliffhanger).\n"
+            f"   - 'emphasis_words': list of 1-3 key words from 'hindi_text' to stress.\n"
+            f"6. TRANSFORMATIVE COMMENTARY & ANALYSIS: Summarize dialogue naturally AND weave in genuine commentary/reactions. For silent/action panels, set 'speaker': 'Narrator' and add a gripping reaction.\n"
+            f"7. MOTION: Assign 'motion_preset': 'pan_up' or 'pan_down'.\n"
             f"{opening_hook_rule}"
             f"{cliffhanger_note}\n"
             f"{situational_casting_rule}\n"
             f"Output strictly valid JSON with keys: 'title', 'hindi_hook', 'scenes': list of {{"
-            f"'suggested_panel': str, 'speaker': str, 'hindi_text': str, 'motion_preset': 'pan_up' | 'pan_down'}}"
+            f"'suggested_panel': str, 'speaker': str, 'scene_purpose': str, 'delivery_tone': str, "
+            f"'speech_speed': float, 'pause_after_ms': int, 'emphasis_words': [str], "
+            f"'hindi_text': str, 'motion_preset': 'pan_up' | 'pan_down'}}"
         )
 
         parts: List[dict] = [{"text": prompt_text}]
@@ -987,6 +1003,11 @@ def generate_chapter_screenplay(
                                 "properties": {
                                     "suggested_panel": {"type": "STRING"},
                                     "speaker": {"type": "STRING"},
+                                    "scene_purpose": {"type": "STRING"},
+                                    "delivery_tone": {"type": "STRING"},
+                                    "speech_speed": {"type": "NUMBER"},
+                                    "pause_after_ms": {"type": "INTEGER"},
+                                    "emphasis_words": {"type": "ARRAY", "items": {"type": "STRING"}},
                                     "hindi_text": {"type": "STRING"},
                                     "motion_preset": {"type": "STRING", "enum": ["pan_up", "pan_down"]},
                                 },
@@ -1168,10 +1189,29 @@ def generate_chapter_screenplay(
             except Exception:
                 pass
 
+            raw_tone = sc.get("delivery_tone")
+            delivery_tone = str(raw_tone).strip().lower() if raw_tone else None
+            raw_speed = sc.get("speech_speed")
+            try:
+                speech_speed = max(0.82, min(1.18, float(raw_speed))) if raw_speed is not None else None
+            except Exception:
+                speech_speed = None
+            raw_pause = sc.get("pause_after_ms")
+            try:
+                pause_after_ms = max(40, min(900, int(raw_pause))) if raw_pause is not None else None
+            except Exception:
+                pause_after_ms = None
+            raw_emph = sc.get("emphasis_words")
+            emphasis_words = [str(w).strip() for w in raw_emph if str(w).strip()] if isinstance(raw_emph, list) else []
+
             scene_item = DialogueSceneItem(
                 speaker=speaker,
                 speaker_gender=speaker_gender,
-                scene_purpose="dialogue",
+                scene_purpose=str(sc.get("scene_purpose") or "dialogue"),
+                delivery_tone=delivery_tone,
+                speech_speed=speech_speed,
+                pause_after_ms=pause_after_ms,
+                emphasis_words=emphasis_words,
                 hindi_text=hindi_text,
                 suggested_panel=p_name,
                 motion_preset=motion if motion in ["pan_up", "pan_down"] else "pan_up",

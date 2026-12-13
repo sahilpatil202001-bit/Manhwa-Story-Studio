@@ -107,6 +107,10 @@ class SceneItem(BaseModel):
     transition_duration: float = Field(0.5, ge=0.0, le=2.0)
     speaker: str = "Narrator" # Narrator, Protagonist, Villain, Female, Elder, etc.
     speaker_gender: Optional[str] = None # "male", "female", or "narrator" (detected from character face & dialogue)
+    delivery_tone: Optional[str] = None # conversational, intense, suspense, cold, shocked, emotional, playful, epic, whisper
+    speech_speed: Optional[float] = None # Optional relative speed multiplier (0.82 to 1.18)
+    pause_after_ms: Optional[int] = None # Natural breathing/dramatic pause after scene in milliseconds
+    emphasis_words: List[str] = Field(default_factory=list) # Key words/phrases to stress during narration
     narration_text: str = ""
     subtitle_text: str = ""
     audio_cues: List[str] = Field(default_factory=list)

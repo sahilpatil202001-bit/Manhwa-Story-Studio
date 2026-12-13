@@ -320,16 +320,37 @@ def prepare_chapter_gemini_pack(
     roster_hint = reg.format_roster_for_prompt()
     panel_names_csv = ", ".join(p.name for p in panels)
     prompt = (
-        f"You are a top viral Indian Hindi Manhwa Recap & Comic-Dub Screenwriter.\n"
+        f"You are a top HUMAN Indian Modern Hinglish Manhwa Storyteller & YouTube Narrator (NOT an AI translator or news anchor).\n"
         f"Series: '{clean_series_name}' — Chapter {chapter} ({len(panels)} panels across {len(sheet_files)} attached numbered sheets).\n"
         f"{roster_hint}\n\n"
-        f"TASK: Read ALL {len(panels)} panels in exact sequential order ({panel_names_csv}) and write a gripping, fast-paced, natural Hindi/Hinglish screenplay (Devanagari Hindi with natural modern words like Master, Power, Attack, System written in Devanagari).\n"
+        f"TASK: Read ALL {len(panels)} panels in exact sequential order ({panel_names_csv}) and write a natural, human-sounding Modern Hinglish narration screenplay that feels like a real person telling an intense story to a friend.\n"
         f"RULES:\n"
         f"1. Output STRICTLY valid JSON (no commentary outside JSON) with keys: title, hindi_hook, scenes.\n"
-        f"2. Each item in 'scenes' MUST have: suggested_panel (exact filename like 'panel_001.webp'), speaker (exact character name or 'Narrator'), speaker_gender ('male', 'female', or 'narrator'), scene_purpose ('hook', 'dialogue', 'action', 'reveal', 'climax', 'cliffhanger'), hindi_text (1-2 punchy spoken Hindi sentences — NO repeated lines, NO robotic filler), motion_preset ('pan_down', 'pan_up', 'slow_zoom_in', 'slow_zoom_out').\n"
-        f"3. Cover EVERY panel cleanly in order from {panels[0].name} to {panels[-1].name}.\n"
-        f"4. Return ONLY the JSON object:\n"
-        f'{{"title": "...", "hindi_hook": "...", "scenes": [{{"suggested_panel": "{panels[0].name}", "speaker": "Narrator", "speaker_gender": "narrator", "scene_purpose": "hook", "hindi_text": "...", "motion_preset": "slow_zoom_in"}}]}}'
+        f"2. HUMAN-LIKE CONVERSATIONAL RHYTHM (ZERO AI-SOUNDING PROSE):\n"
+        f"   - VARY YOUR SENTENCE LENGTHS! Mix ultra-short 2-5 word punchy beats ('पर एक सेकंड...', 'सब कुछ शांत हो गया।', 'और फिर — खेल खत्म!') with medium conversational sentences. NEVER write every panel in the same robotic 15-word formula.\n"
+        f"   - USE NATURAL PAUSES & EMPHASIS: Use '...' for a suspenseful human breath/pause before a twist or reveal, and '—' for a sharp dramatic pivot (e.g. 'सबको लगा वो हार गया... लेकिन उसकी आंखों में डर नहीं, एक ठंडी मुस्कान थी।').\n"
+        f"   - TALK LIKE A REAL STORYTELLER: Use natural spoken connectors ('अब ध्यान से देखो,', 'यहीं पर असली गेम पलटता है,', 'सोचो ज़रा,', 'और तभी...') so the script flows seamlessly from panel to panel.\n"
+        f"   - STRICTLY BAN AI CLICHÉS & FAKE TTS SOUNDS: NEVER write robotic lines like 'यह कोई मामूली लड़ाई नहीं थी, बल्कि...', 'चारों तरफ गूंज रही थी', 'चिंगारियां आसमान छू रही थीं', or literal text laughs/groans like 'हेहेहे!', 'हाहाहा!', 'आह!', 'उह!' (TTS reads those like a robot).\n"
+        f"3. NATURAL MODERN HINGLISH (100% DEVANAGARI SCRIPT, NO SHUDDH TEXTBOOK HINDI):\n"
+        f"   - Mix everyday spoken Hindi with common modern English words written in Devanagari phonetics (पावर, अटैक, डिफेंस, लेवल, सिस्टम, मास्टर, बॉस, प्लान, सीक्रेट, डेंजर, फाइट, ट्रेनिंग, स्किल, टीम, रैंक, मिशन, टारगेट, रिएक्शन, कंट्रोल, टाइमिंग, शॉक, टेंशन, एनर्जी, स्पीड, सीन, ट्विस्ट, रिस्क, स्मार्ट, स्ट्रॉन्ग, सिचुएशन, प्रॉब्लम).\n"
+        f"   - STRICTLY AVOID heavy Sanskritized/bookish Hindi ('प्रहार', 'अवलोकन', 'कदाचित', 'प्रतीक्षा', 'भविष्यवाणी', 'रहस्यमयी', 'विनाशकारी', 'षड्यंत्र', 'आंतरिक ऊर्जा', 'युद्ध कौशल', 'मंजर', 'सन्नाटा', 'अतीत की उस भयानक रात में').\n"
+        f"   - Keep the tone modern, engaging, and classy (no cheap tapori slang like 'अबे', 'बे', 'बवाल', 'कांड', 'फाड़ू').\n"
+        f"4. VOICE ACTING & PROSODY METADATA FOR EVERY SCENE:\n"
+        f"   - Each item in 'scenes' MUST have:\n"
+        f"     * suggested_panel: exact filename like '{panels[0].name}'\n"
+        f"     * speaker: exact character name or 'Narrator'\n"
+        f"     * speaker_gender: 'male', 'female', or 'narrator'\n"
+        f"     * scene_purpose: 'hook', 'dialogue', 'action', 'reveal', 'commentary', 'climax', 'cliffhanger', or 'verdict'\n"
+        f"     * delivery_tone: 'conversational', 'intense', 'suspense', 'cold', 'shocked', 'emotional', 'playful', 'epic', or 'whisper'\n"
+        f"     * speech_speed: number from 0.88 (slow heavy suspense/reveal) to 1.08 (fast intense action); default 1.0\n"
+        f"     * pause_after_ms: integer milliseconds of breathing room after the line (80 for fast action cut, 180-220 normal, 360-450 after a big reveal or cliffhanger)\n"
+        f"     * emphasis_words: array of 1-3 key words from hindi_text that the narrator should emphasize\n"
+        f"     * hindi_text: natural spoken Modern Hinglish line(s) with human pauses ('...', '—', ',') and zero robotic filler\n"
+        f"     * motion_preset: 'pan_down', 'pan_up', 'slow_zoom_in', or 'slow_zoom_out'\n"
+        f"5. TRANSFORMATIVE COMMENTARY (REQUIRED): Don't just translate bubbles verbatim. Blend storytelling with at least 3-4 sharp 'commentary'/'verdict' beats explaining why a move is genius or dangerous, plus a punchy cliffhanger/verdict at the end.\n"
+        f"6. Cover EVERY panel cleanly in order from {panels[0].name} to {panels[-1].name}.\n"
+        f"7. Return ONLY the JSON object:\n"
+        f'{{"title": "...", "hindi_hook": "...", "scenes": [{{"suggested_panel": "{panels[0].name}", "speaker": "Narrator", "speaker_gender": "narrator", "scene_purpose": "hook", "delivery_tone": "suspense", "speech_speed": 0.94, "pause_after_ms": 340, "emphasis_words": ["..."], "hindi_text": "...", "motion_preset": "slow_zoom_in"}}]}}'
     )
 
     return {
@@ -567,6 +588,20 @@ def import_chapter_gemini_json(
             motion = str(sc.get("motion_preset") or ("pan_down" if idx % 2 == 0 else "pan_up")).strip()
             if motion not in ("static", "slow_zoom_in", "slow_zoom_out", "pan_up", "pan_down", "pan_left", "pan_right"):
                 motion = "pan_down"
+            raw_tone = sc.get("delivery_tone")
+            delivery_tone = str(raw_tone).strip().lower() if raw_tone else None
+            raw_speed = sc.get("speech_speed")
+            try:
+                speech_speed = max(0.82, min(1.18, float(raw_speed))) if raw_speed is not None else None
+            except Exception:
+                speech_speed = None
+            raw_pause = sc.get("pause_after_ms")
+            try:
+                pause_after_ms = max(40, min(900, int(raw_pause))) if raw_pause is not None else None
+            except Exception:
+                pause_after_ms = None
+            raw_emph = sc.get("emphasis_words")
+            emphasis_words = [str(w).strip() for w in raw_emph if str(w).strip()] if isinstance(raw_emph, list) else []
             est_dur = max(2.6, round(len(hindi_txt.split()) * 0.42 + 0.6, 2))
             scene_items.append(
                 SceneItem(
@@ -577,6 +612,10 @@ def import_chapter_gemini_json(
                     motion_preset=motion,
                     speaker=spk,
                     speaker_gender=gender,
+                    delivery_tone=delivery_tone,
+                    speech_speed=speech_speed,
+                    pause_after_ms=pause_after_ms,
+                    emphasis_words=emphasis_words,
                     narration_text=hindi_txt,
                     subtitle_text=hindi_txt,
                     supporting_panel_ids=[panel] if panel else [],
